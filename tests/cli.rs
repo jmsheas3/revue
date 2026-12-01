@@ -76,12 +76,12 @@ fn version_prints_the_version_and_commit_and_exits_0() {
 fn a_path_that_is_not_a_folder_is_an_error() {
     let dir = TempDir::new("cli-norepo");
     write(dir.path(), "a.txt", "one\n");
-    let out = revue().arg(dir.path().join("a.txt")).arg("--no-open").output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("a.txt is not a folder"), "{}", String::from_utf8_lossy(&out.stderr));
-    let out = revue().arg(dir.path().join("missing")).arg("--no-open").output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("missing: No such file"), "{}", String::from_utf8_lossy(&out.stderr));
+    for (path, msg) in [("a.txt", "a.txt is not a folder"), ("missing", "missing: No such file")] {
+        let out = revue().arg(dir.path().join(path)).arg("--no-open").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{path}: {err}");
+        assert!(err.contains(msg), "{path}: {err}");
+    }
 }
 
 // The banner says when a folder is shown as a plain folder.

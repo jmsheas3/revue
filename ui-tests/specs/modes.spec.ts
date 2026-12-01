@@ -5,11 +5,10 @@
 // uncommitted tracked changes).
 import {
   test, expect, lines, modeTab, overviewTitle, commitList, treeRow, section, viewLabel, hashParams, recordRequests,
-  cleanEnv, sectionPaths, addedLines, removedLines, type Repo,
-  recordEvents, focusMain, hold,
+  sectionPaths, addedLines, removedLines, type Repo, recordEvents, focusMain, hold, holdCommitList, overtake, manyCommits,
+  noDefaultBase,
 } from '../fixtures';
-import type { Locator, Page, Request } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import type { Locator, Page } from '@playwright/test';
 
 // main: "base" (a.txt), then "main only" (b.txt); feature, from "base": "feature work" (c.txt). Checked out: `at`.
 function forkedRepo(repo: Repo, at: 'main' | 'feature') {
@@ -162,19 +161,7 @@ test.describe('History', () => {
   });
 
   test('"Load more" appends the next page of commits', async ({ page, repo, revue }) => {
-    // The log loads 200 commits at a time (loadCommits in app.js). One git fast-import makes the 205 commits, rather
-    // than two git runs each, with the same increasing fixed dates Repo.commit gives.
-    let stream = '';
-    for (let i = 1; i <= 205; i++) {
-      const who = `Test <test@example.com> ${1_700_000_000 + i * 60} +0000`;
-      const msg = `commit ${i}\n`;
-      stream += `commit refs/heads/main\nauthor ${who}\ncommitter ${who}\ndata ${msg.length}\n${msg}`;
-      if (i === 1) stream += 'M 100644 inline a.txt\ndata 2\na\n';
-      stream += '\n';
-    }
-    // Repo.git's environment, run directly because Repo.git gives git no stdin.
-    execFileSync('git', ['fast-import', '--quiet'], { cwd: repo.dir, input: stream, env: cleanEnv(), stdio: 'pipe' });
-    repo.git('reset', '-q', '--hard'); // the index and work tree, which fast-import leaves alone
+    manyCommits(repo, 205); // the log loads 200 commits at a time (loadCommits in app.js)
     const s = await revue.start();
     await s.open(page, 'mode=commit');
 
@@ -329,7 +316,7 @@ test.describe('History', () => {
       await expect(section(page, 'b.txt')).toHaveCount(1);
       await s.debug({ watchError: 'off for this test' });
       const atTip = (path: string) => (u: URL) => u.pathname === path && u.searchParams.get('ref') === 'HEAD';
-      const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+      const list = await holdCommitList(page);
       const heldNotes = notes === 'after' ? await hold(page, atTip('/api/annotations')) : null;
       const tip = Promise.all([
         page.waitForResponse(r => atTip('/api/tree')(new URL(r.url()))),
@@ -508,12 +495,7 @@ test.describe('Branch', () => {
   });
 
   test('a base that doesn\'t exist, with no default base to fall back to, asks for one', async ({ page, repo, revue }) => {
-    repo.write('a.txt', 'a\n');
-    repo.commit('base');
-    repo.git('branch', '-m', 'main', 'trunk');
-    repo.switch('topic', true);
-    repo.write('t.txt', 'topic\n');
-    repo.commit('topic work');
+    noDefaultBase(repo);
     const s = await revue.start();
     await s.open(page, 'mode=branch&base=nope');
     await expect(page.getByRole('status')).toHaveText('Base \'nope\' doesn\'t exist');
@@ -527,13 +509,7 @@ test.describe('Branch', () => {
   });
 
   test('with no default base it asks for one, and a picked base is compared with', async ({ page, repo, revue }) => {
-    // No main, master, origin/main, origin/master or develop.
-    repo.write('a.txt', 'a\n');
-    repo.commit('base');
-    repo.git('branch', '-m', 'main', 'trunk');
-    repo.switch('topic', true);
-    repo.write('t.txt', 'topic\n');
-    repo.commit('topic work');
+    noDefaultBase(repo);
     const s = await revue.start();
     const trees = recordRequests(page, /^\/api\/tree$/);
     await s.open(page);
@@ -615,25 +591,9 @@ test.describe('Branch', () => {
     await treeRow(page, 'c.txt').click();
     await expect(viewLabel(page)).toHaveText('c.txt');
 
-    // Hold the tree that the base change loads until a live update's newer tree load has been answered, so the live
-    // update's refresh is the one that draws.
-    const olderTree = (u: URL) => u.pathname === '/api/tree' && u.searchParams.get('base') === 'older';
-    const olderTrees: Request[] = [];
-    page.on('request', r => { if (olderTree(new URL(r.url()))) olderTrees.push(r); });
-    let release!: () => void;
-    const held = new Promise<void>(r => { release = r; });
-    let holding = true;
-    await page.route(olderTree, async route => {
-      if (holding) { holding = false; await held; }
-      await route.continue();
-    });
-    await page.getByLabel('Compared with').selectOption('older');
-    await expect.poll(() => olderTrees.length).toBe(1);
-    repo.branch('other'); // a ref change: a `git` live update, which refreshes the tree
-    // (The watcher may report the ref change in more than one message, so there can be more than one.)
-    await expect.poll(() => olderTrees.length).toBeGreaterThanOrEqual(2);
-    await Promise.all(olderTrees.slice(1).map(r => r.response()));
-    release();
+    // The tree that the base change loads is held until a live update's newer tree load has been answered.
+    await overtake(page, u => u.pathname === '/api/tree' && u.searchParams.get('base') === 'older',
+      () => page.getByLabel('Compared with').selectOption('older'), () => repo.branch('other'));
 
     // The overview of the comparison with older: d.txt only (c.txt is in the comparison with main).
     await expect(viewLabel(page)).toHaveText('All changes · 1 file');

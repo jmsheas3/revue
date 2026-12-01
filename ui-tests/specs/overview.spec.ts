@@ -3,7 +3,7 @@
 // opened, and long overviews drawn a page of sections at a time.
 import {
   test, expect, lines, treeRow, folderRow, section, sectionPaths, overviewTitle, viewLabel, recordRequests, recordEvents,
-  addedLines, removedLines, hold, focusMain, Repo,
+  addedLines, removedLines, holdCommitList, focusMain, editedFiles, Repo, type Server,
 } from '../fixtures';
 import type { Page } from '@playwright/test';
 import * as fs from 'node:fs';
@@ -312,10 +312,7 @@ test('an untracked text file over 2 MB starts collapsed and says it is too large
 // Only the first screen's diffs are fetched up front; the rest load as their sections come within the observer's
 // margin of the viewport.
 test('overview diffs load only as their sections come into view', async ({ page, repo, revue }) => {
-  const files = Array.from({ length: 40 }, (_, i) => `f${String(i + 1).padStart(2, '0')}.txt`);
-  for (const f of files) repo.write(f, lines(10));
-  repo.commit('initial');
-  for (const f of files) repo.write(f, lines(10, 4));
+  const files = editedFiles(repo, 40);
   const s = await revue.start();
   const diffRequests = recordRequests(page, /^\/api\/diffs?$/);
   const requested = () => diffRequests.flatMap(u => new URL(u).searchParams.getAll('path'));
@@ -341,25 +338,28 @@ test('overview diffs load only as their sections come into view', async ({ page,
   await expect(section(page, 'f20.txt').getByRole('table')).toHaveCount(0);
 });
 
-// The page holds the next view's range as soon as it is asked for, and api() adds the range to every request. The
-// overview still shown while History waits for its commit list (held here) used to load the sections scrolled to with
-// History's range: the wrong diffs, for sections that are about to go.
-test('an overview being replaced loads no diffs with the next view\'s range', async ({ page, repo, revue }) => {
-  const files = Array.from({ length: 60 }, (_, i) => `f${String(i + 1).padStart(2, '0')}.txt`);
-  for (const f of files) repo.write(f, lines(10));
-  repo.commit('initial');
-  for (const f of files) repo.write(f, lines(10, 4));
+// Opens an overview of 60 edited files, presses 2 with History's commit list held, and scrolls the overview, still
+// shown, to its end. Returns the held list.
+async function scrolledWhileHistoryLoads(page: Page, repo: Repo, revue: { start(): Promise<Server> }) {
+  editedFiles(repo, 60);
   const s = await revue.start();
   await s.open(page);
   await expect(addedLines(section(page, 'f01.txt'))).toHaveText(['edited 5']);
-  const asked = recordRequests(page, /^\/api\/diffs?$/);
-  const forHistory = () => asked.filter(u => new URL(u).searchParams.get('mode') === 'commit');
-
-  const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+  const list = await holdCommitList(page);
   await focusMain(page);
   await page.keyboard.press('2');
   await list.held;
   await page.locator('#main').evaluate(el => { el.scrollTop = el.scrollHeight; });
+  return list;
+}
+
+// The page holds the next view's range as soon as it is asked for, and api() adds the range to every request. The
+// overview still shown while History waits for its commit list (held here) used to load the sections scrolled to with
+// History's range: the wrong diffs, for sections that are about to go.
+test('an overview being replaced loads no diffs with the next view\'s range', async ({ page, repo, revue }) => {
+  const asked = recordRequests(page, /^\/api\/diffs?$/);
+  const forHistory = () => asked.filter(u => new URL(u).searchParams.get('mode') === 'commit');
+  const list = await scrolledWhileHistoryLoads(page, repo, revue);
   // Two frames for the observer's callbacks (see the test above), then time for any request they make.
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   await page.waitForTimeout(500);
@@ -374,19 +374,7 @@ test('an overview being replaced loads no diffs with the next view\'s range', as
 // The sections skipped meanwhile keep what they need to load: when the same overview is asked for again before the other
 // view is drawn (1 pressed while History still waits for its list), its render takes them over, and they load.
 test('sections skipped while another view loaded load once their overview is asked for again', async ({ page, repo, revue }) => {
-  const files = Array.from({ length: 60 }, (_, i) => `f${String(i + 1).padStart(2, '0')}.txt`);
-  for (const f of files) repo.write(f, lines(10));
-  repo.commit('initial');
-  for (const f of files) repo.write(f, lines(10, 4));
-  const s = await revue.start();
-  await s.open(page);
-  await expect(addedLines(section(page, 'f01.txt'))).toHaveText(['edited 5']);
-
-  const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
-  await focusMain(page);
-  await page.keyboard.press('2');
-  await list.held;
-  await page.locator('#main').evaluate(el => { el.scrollTop = el.scrollHeight; });
+  const list = await scrolledWhileHistoryLoads(page, repo, revue);
   await page.keyboard.press('1');
   await expect(addedLines(section(page, 'f60.txt'))).toHaveText(['edited 5']);
   await expect(overviewTitle(page)).toHaveText('Uncommitted changes');
@@ -397,14 +385,19 @@ test('sections skipped while another view loaded load once their overview is ask
 // Going back to an overview seen before draws its diffs from diffCache. Its first screen used to be asked for all the
 // same (prefetchDiffs didn't look at the cache): a request for nothing, every time. A file edited meanwhile has a new
 // version tag, so its diff isn't cached: only it is asked for.
-test('an overview seen before asks only for the diffs that changed since', async ({ page, repo, revue }) => {
-  const files = ['a.txt', 'b.txt', 'c.txt'];
-  for (const f of files) repo.write(f, lines(5));
+// a.txt, b.txt and c.txt, each with line 3 of 5 edited.
+const abc = ['a.txt', 'b.txt', 'c.txt'];
+function threeEdits(repo: Repo) {
+  for (const f of abc) repo.write(f, lines(5));
   repo.commit('initial');
-  for (const f of files) repo.write(f, lines(5, 2));
+  for (const f of abc) repo.write(f, lines(5, 2));
+}
+
+test('an overview seen before asks only for the diffs that changed since', async ({ page, repo, revue }) => {
+  threeEdits(repo);
   const s = await revue.start();
   await s.open(page);
-  for (const f of files) await expect(addedLines(section(page, f))).toHaveText(['edited 3']);
+  for (const f of abc) await expect(addedLines(section(page, f))).toHaveText(['edited 3']);
   const messages = await recordEvents(page);
   await page.keyboard.press('2');
   await expect(overviewTitle(page)).toHaveText('initial');
@@ -474,12 +467,6 @@ test.describe('a failed prefetch of the first screen', () => {
   // /api/diffs answers 500 on purpose (page.route), which the guard otherwise fails the test for.
   test.use({ allowServerErrors: true });
 
-  const files = ['a.txt', 'b.txt', 'c.txt'];
-  function threeEdits(repo: Repo) {
-    for (const f of files) repo.write(f, lines(5));
-    repo.commit('initial');
-    for (const f of files) repo.write(f, lines(5, 2));
-  }
   const failDiffs = (page: Page) => page.route(u => u.pathname === '/api/diffs', route => route.fulfill({
     status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'diffs failed' }),
   }));
@@ -492,7 +479,7 @@ test.describe('a failed prefetch of the first screen', () => {
     const s = await revue.start();
     await failDiffs(page);
     await s.open(page);
-    for (const f of files) await expect(section(page, f).locator('.diff-body')).toHaveText('Error: diffs failed');
+    for (const f of abc) await expect(section(page, f).locator('.diff-body')).toHaveText('Error: diffs failed');
   });
 
   // A prefetched diff no section takes: the context changes just as the first screen's diffs are asked for, before the
@@ -522,7 +509,7 @@ test.describe('a failed prefetch of the first screen', () => {
     await failDiffs(page);
     const asked = recordRequests(page, /^\/api\/diffs$/);
     await s.open(page);
-    for (const f of files) await expect(section(page, f).locator('.diff-body')).toHaveText('Error: diffs failed');
+    for (const f of abc) await expect(section(page, f).locator('.diff-body')).toHaveText('Error: diffs failed');
     await expect(page.locator('#context-select')).toHaveValue('10');
     // The prefetch was for 3 lines of context, and the sections asked for 10 themselves.
     const contexts = asked.map(u => new URL(u).searchParams.get('context'));

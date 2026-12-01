@@ -307,6 +307,19 @@ fn shown(s: &Server, path: &str, data: &[u8], mime: &str, (w, h): (u32, u32)) {
     assert_eq!(file(s, path, &[]), info, "{path}");
 }
 
+// An image's path, bytes, type and size.
+type Case<P> = (P, Vec<u8>, &'static str, (u32, u32));
+
+// Writes each case's file, then checks each is shown as shown() checks it.
+fn shown_all<P: AsRef<str>>(dir: &TempDir, s: &Server, cases: &[Case<P>]) {
+    for (path, data, _, _) in cases {
+        put(dir, path.as_ref(), data);
+    }
+    for (path, data, mime, size) in cases {
+        shown(s, path.as_ref(), data, mime, *size);
+    }
+}
+
 // What /api/file says of a file /api/image refuses, and the status and error /api/image refuses it with.
 fn refused(s: &Server, path: &str, image_info: Value, status: u16, error: &str) {
     assert_eq!(file(s, path, &[])["image"], image_info, "{path}");
@@ -342,12 +355,7 @@ fn every_format_is_told_by_its_signature_and_sized_by_its_header() {
         // The largest icon, by its own header: a PNG of 48 × 48 listed as 16 × 16, and a bitmap of 256 × 256.
         ("i.ico", ico(&[((16, 16), png(48, 48)), ((0, 0), bmp_icon(256, 256))]), "image/x-icon", (256, 256)),
     ];
-    for (path, data, _, _) in &cases {
-        put(&dir, path, data);
-    }
-    for (path, data, mime, size) in &cases {
-        shown(&s, path, data, mime, *size);
-    }
+    shown_all(&dir, &s, &cases);
 }
 
 // Browsers draw a JPEG or a PNG turned as its EXIF orientation says: 5 to 8 are a quarter turn, which swaps its width
@@ -372,12 +380,7 @@ fn a_jpeg_or_png_is_sized_as_its_exif_orientation_turns_it() {
     webp.extend((orientation(false, 6).len() as u32).to_le_bytes());
     webp.extend(orientation(false, 6));
     cases.push(("turned.webp".into(), webp, "image/webp", (40, 10)));
-    for (path, data, _, _) in &cases {
-        put(&dir, path, data);
-    }
-    for (path, data, mime, size) in &cases {
-        shown(&s, path, data, mime, *size);
-    }
+    shown_all(&dir, &s, &cases);
 
     // Turning it changes no pixel count: 50 million exactly is shown, and more is refused, turned.
     let most = png_exif(10_000, 5_000, &orientation(true, 8), false);
@@ -400,32 +403,20 @@ fn exif_that_cant_be_read_leaves_the_image_as_stored() {
     many[8..10].copy_from_slice(&[0xFF, 0xFF]); // 65,535 entries claimed, one there, and no orientation
     let mut magic = six.clone();
     magic[2] = 43;
-    let damaged = [
-        ("cut", six[..six.len() - 10].to_vec()), // ends inside the orientation's entry
-        ("cut-after", six[..six.len() - 6].to_vec()), // ends 2 bytes short of its end, after its value
-        ("far", far),
-        ("many", many),
-        ("order", [&b"IM"[..], &six[2..]].concat()),
-        ("magic", magic),
-        ("long", tiff(false, &[(0x112, 4, 1, 6)])), // a LONG, not a SHORT
-        ("count", tiff(false, &[(0x112, 3, 2, 6)])),
-        ("nine", tiff(false, &[(0x112, 3, 1, 9)])),
-        ("empty", vec![]),
-    ];
-    // Undamaged, it is turned.
-    put(&dir, "six.jpg", &jpeg_exif(40, 10, &six));
-    shown(&s, "six.jpg", &jpeg_exif(40, 10, &six), "image/jpeg", (10, 40));
-    put(&dir, "six.png", &png_exif(40, 10, &six, false));
-    shown(&s, "six.png", &png_exif(40, 10, &six, false), "image/png", (10, 40));
-    for (name, tiff) in &damaged {
-        for (path, data, mime) in [
-            (format!("{name}.jpg"), jpeg_exif(40, 10, tiff), "image/jpeg"),
-            (format!("{name}.png"), png_exif(40, 10, tiff, false), "image/png"),
-        ] {
-            put(&dir, &path, &data);
-            shown(&s, &path, &data, mime, (40, 10));
-        }
-    }
+    each_turned_or_not(&dir, &s, &[
+        // Undamaged, it is turned.
+        ("six", six.clone(), true),
+        ("cut", six[..six.len() - 10].to_vec(), false), // ends inside the orientation's entry
+        ("cut-after", six[..six.len() - 6].to_vec(), false), // ends 2 bytes short of its end, after its value
+        ("far", far, false),
+        ("many", many, false),
+        ("order", [&b"IM"[..], &six[2..]].concat(), false),
+        ("magic", magic, false),
+        ("long", tiff(false, &[(0x112, 4, 1, 6)]), false), // a LONG, not a SHORT
+        ("count", tiff(false, &[(0x112, 3, 2, 6)]), false),
+        ("nine", tiff(false, &[(0x112, 3, 1, 9)]), false),
+        ("empty", vec![], false),
+    ]);
     // An eXIf chunk that runs past the end of the file.
     let mut long = png_exif(40, 10, &six, false);
     long[33..37].copy_from_slice(&1_000_000u32.to_be_bytes());
@@ -562,11 +553,8 @@ fn a_jpeg_is_sized_as_its_exif_resolution_scales_it() {
         ("later.jpg", (200, 100), exif_tiff(false, &unit_long_first, &dims(100, 50)), (100, 50)),
         ("sub-first.jpg", (200, 100), exif_tiff(false, &both_dims, &dims(100, 50)), (100, 50)),
     ];
-    for (path, (w, h), tiff, size) in &cases {
-        let data = jpeg_exif(*w, *h, tiff);
-        put(&dir, path, &data);
-        shown(&s, path, &data, "image/jpeg", *size);
-    }
+    let cases: Vec<_> = cases.into_iter().map(|(path, (w, h), tiff, size)| (path, jpeg_exif(w, h, &tiff), "image/jpeg", size)).collect();
+    shown_all(&dir, &s, &cases);
 }
 
 // The tags must say all of it, as browsers read them: a resolution alone, which cameras and editors write for print, or
@@ -576,8 +564,6 @@ fn a_jpeg_is_sized_as_its_exif_resolution_scales_it() {
 fn a_resolution_scales_a_jpeg_only_when_its_tags_say_all_of_it() {
     let (dir, s) = repo();
     let good = resolution(144, 144, (100, 50));
-    put(&dir, "good.jpg", &jpeg_exif(200, 100, &good));
-    shown(&s, "good.jpg", &jpeg_exif(200, 100, &good), "image/jpeg", (100, 50));
     // 144 dpi without one of its tags, or with other entries for it in its place, and pixel dimensions for 144.
     let without = |tag: u16| dpi(144, 144).into_iter().filter(|&(t, _)| t != tag).collect::<Vec<_>>();
     let with = |tag: u16, vals: &[Val]| [without(tag), vals.iter().map(|&v| (tag, v)).collect()].concat();
@@ -617,14 +603,13 @@ fn a_resolution_scales_a_jpeg_only_when_its_tags_say_all_of_it() {
         ("second-pointer", at([dpi(144, 144), vec![(0x8769, Val::Long(0xFFFF_FFF0))]].concat())),
         ("cut", good[..good.len() - 4].to_vec()), // ends inside YResolution
     ];
-    for (name, tiff) in &stored {
-        let (path, data) = (format!("{name}.jpg"), jpeg_exif(200, 100, tiff));
-        put(&dir, &path, &data);
-        shown(&s, &path, &data, "image/jpeg", (200, 100));
-    }
-    let png = png_exif(200, 100, &good, false);
-    put(&dir, "good.png", &png);
-    shown(&s, "good.png", &png, "image/png", (200, 100));
+    // With all of its tags, a JPEG is scaled, and a PNG isn't.
+    let mut cases = vec![
+        ("good.jpg".to_string(), jpeg_exif(200, 100, &good), "image/jpeg", (100, 50)),
+        ("good.png".to_string(), png_exif(200, 100, &good, false), "image/png", (200, 100)),
+    ];
+    cases.extend(stored.iter().map(|(name, tiff)| (format!("{name}.jpg"), jpeg_exif(200, 100, tiff), "image/jpeg", (200, 100))));
+    shown_all(&dir, &s, &cases);
 }
 
 // Decoding an image takes the pixels it stores, whatever size it is drawn at: over 50 million it is refused, and says

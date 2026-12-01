@@ -5,8 +5,7 @@
 // between 761 and 1150 px, with room for the stale badge.
 import {
   test, expect, lines, png, focusMain, reload, treeRow, folderRow, section, addedLines, viewLabel, commitList, fileTree,
-  overviewTitle, hold,
-  type Repo, type Server, type StartOptions,
+  overviewTitle, hold, expectDiffControls, type Repo, type Server, type StartOptions,
 } from '../fixtures';
 import type { Page, BrowserContext, Locator } from '@playwright/test';
 import * as fs from 'node:fs';
@@ -324,9 +323,6 @@ test.describe('context', () => {
 // Context and Split/Unified apply to text diffs only. The toolbar hides them where none is drawn: a binary change's
 // diff (an image's Before and After, or "Binary file changed"), an untracked file too large to diff, and an overview
 // whose changes are all binary. The ⋯ menu's Context, in narrow windows, follows the same rule (at 760 px or less).
-async function expectDiffControls(page: Page, visible: boolean) {
-  for (const control of [page.locator('#context-ctl'), page.locator('#layout-seg')]) await expect(control).toBeVisible({ visible });
-}
 const RED: [number, number, number, number] = [255, 0, 0, 255];
 const BLUE: [number, number, number, number] = [0, 0, 255, 255];
 
@@ -779,6 +775,16 @@ test.describe('at 760 px or less', () => {
 
   const drawerButton = (page: Page) => page.getByRole('button', { name: 'Files and commits' });
   const side = (page: Page) => page.locator('#side');
+  // The ⋯ button, its menu and the controls in it.
+  function moreMenu(page: Page) {
+    const menu = page.getByRole('group', { name: 'More options' });
+    return {
+      more: page.getByRole('button', { name: 'More', exact: true }), menu,
+      radio: (name: string) => menu.getByRole('radio', { name }),
+      contextLines: menu.getByRole('combobox', { name: 'Context lines' }),
+      shortcuts: menu.getByRole('button', { name: /Keyboard shortcuts/ }),
+    };
+  }
 
   // At 760 px too, the last width before the bar has room for everything (the 761 px tests above).
   for (const width of [PHONE.width, 760]) {
@@ -921,22 +927,21 @@ test.describe('at 760 px or less', () => {
     smallTree(repo);
     const s = await revue.start();
     await s.open(page);
-    const more = page.getByRole('button', { name: 'More', exact: true });
-    const menu = page.getByRole('group', { name: 'More options' });
+    const { more, menu, radio, contextLines, shortcuts } = moreMenu(page);
     await expect.poll(() => shownRange(page)).toEqual([57, 63]);
 
     await more.click();
     await expect(more).toHaveAttribute('aria-expanded', 'true');
     await expect(menu).toBeVisible();
     // Focus goes to the checked theme (Auto, here also the first).
-    await expect(menu.getByRole('radio', { name: /Auto/ })).toBeFocused();
+    await expect(radio('Auto')).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(menu).toBeHidden();
     await expect(more).toBeFocused();
 
     // Context from the menu applies like the toolbar's.
     await more.click();
-    await menu.getByRole('combobox', { name: 'Context lines' }).selectOption('50');
+    await contextLines.selectOption('50');
     await expect(menu).toBeHidden();
     await expect.poll(() => shownRange(page)).toEqual([10, 110]);
     await expect.poll(() => cookie(context, 'context')).toBe('50');
@@ -944,18 +949,18 @@ test.describe('at 760 px or less', () => {
 
     // Theme. Opened again, the menu focuses the theme now checked, Dark, not the first.
     await more.click();
-    await menu.getByRole('radio', { name: 'Dark' }).click();
+    await radio('Dark').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await expect(menu).toBeHidden();
     await more.click();
-    await expect(menu.getByRole('radio', { name: 'Dark' })).toBeFocused();
-    await expect(menu.getByRole('radio', { name: 'Dark' })).toHaveAttribute('aria-checked', 'true');
+    await expect(radio('Dark')).toBeFocused();
+    await expect(radio('Dark')).toHaveAttribute('aria-checked', 'true');
     await page.keyboard.press('Escape');
     await expect(menu).toBeHidden();
 
     // The shortcut list.
     await more.click();
-    await menu.getByRole('button', { name: /Keyboard shortcuts/ }).click();
+    await shortcuts.click();
     await expect(page.getByRole('dialog', { name: 'Keyboard shortcuts' })).toBeVisible();
   });
 
@@ -965,11 +970,7 @@ test.describe('at 760 px or less', () => {
     smallTree(repo);
     const s = await revue.start();
     await s.open(page);
-    const more = page.getByRole('button', { name: 'More', exact: true });
-    const menu = page.getByRole('group', { name: 'More options' });
-    const radio = (name: string) => menu.getByRole('radio', { name });
-    const contextLines = menu.getByRole('combobox', { name: 'Context lines' });
-    const shortcuts = menu.getByRole('button', { name: /Keyboard shortcuts/ });
+    const { more, menu, radio, contextLines, shortcuts } = moreMenu(page);
 
     await more.click();
     await expect(radio('Auto')).toBeFocused();
@@ -1003,11 +1004,7 @@ test.describe('at 760 px or less', () => {
     repo.write('data.bin', Buffer.from([0, 1, 2, 3]));
     const s = await revue.start();
     await s.open(page, 'file=src/a.txt');
-    const more = page.getByRole('button', { name: 'More', exact: true });
-    const menu = page.getByRole('group', { name: 'More options' });
-    const radio = (name: string) => menu.getByRole('radio', { name });
-    const contextLines = menu.getByRole('combobox', { name: 'Context lines' });
-    const shortcuts = menu.getByRole('button', { name: /Keyboard shortcuts/ });
+    const { more, radio, contextLines, shortcuts } = moreMenu(page);
     await expect(addedLines(page.locator('#main'))).toHaveText(['edited 60']);
     await more.click();
     await expect(contextLines).toBeVisible();

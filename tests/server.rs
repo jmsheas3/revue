@@ -226,20 +226,15 @@ fn ignored_folders_get_no_watchers_tracked_ones_do() {
     }
 }
 
+// A tracked Cargo.lock, and a tracked file in a build folder git doesn't ignore, each on a repo of its own.
 #[test]
-fn a_tracked_cargo_lock_change_triggers_an_update() {
-    let (dir, s) = repo();
-    let ev = s.events();
-    write(dir.path(), "Cargo.lock", "version = 4\n");
-    assert!(ev.wait_changes(1, 3000), "no change event");
-}
-
-#[test]
-fn a_tracked_file_in_a_build_folder_git_does_not_ignore_triggers_an_update() {
-    let (dir, s) = repo();
-    let ev = s.events();
-    write(dir.path(), "build/keep.txt", "changed\n");
-    assert!(ev.wait_changes(1, 3000), "no change event");
+fn a_tracked_cargo_lock_or_file_in_a_build_folder_git_does_not_ignore_triggers_an_update() {
+    for (path, text) in [("Cargo.lock", "version = 4\n"), ("build/keep.txt", "changed\n")] {
+        let (dir, s) = repo();
+        let ev = s.events();
+        write(dir.path(), path, text);
+        assert!(ev.wait_changes(1, 3000), "{path}: no change event");
+    }
 }
 
 #[test]

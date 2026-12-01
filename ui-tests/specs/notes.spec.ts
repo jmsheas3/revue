@@ -6,7 +6,7 @@
 // views" button, the outdated flag when the annotated lines change, and note text that is never parsed as HTML.
 import {
   test, expect, hashParams, lines, reload, section, hold, focusMain, overviewTitle, addedLines, viewLabel, type Repo,
-  type Server,
+  type Server, holdCommitList, noDefaultBase,
 } from '../fixtures';
 import type { Page } from '@playwright/test';
 
@@ -437,7 +437,7 @@ test('the notes History opens with are its first commit\'s, even when the commit
   await page.keyboard.press('1');
   await expect(page.locator('#main .empty-state')).toBeVisible();
 
-  const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+  const list = await holdCommitList(page);
   await page.keyboard.press('2');
   await list.held;
   await s.annotate({ file: 'a.txt', line: 1, text: 'on side', mode: 'commit', ref: S });
@@ -462,7 +462,7 @@ test('notes that arrive while History waits for its commit list are not put on t
   await s.open(page);
   await expect(addedLines(section(page, 'a.txt'))).toHaveText(['edited 5', 'edited 15']);
 
-  const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+  const list = await holdCommitList(page);
   await focusMain(page);
   await page.keyboard.press('2');
   await list.held;
@@ -485,7 +485,7 @@ test('a note left in another view while History waits for its commit list is cou
   await s.open(page, 'mode=working&file=a.txt');
   await expect(page.locator('#main table.code')).toContainText('edited 5');
 
-  const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+  const list = await holdCommitList(page);
   const tipNotes = page.waitForResponse(r => new URL(r.url()).pathname === '/api/annotations'
     && new URL(r.url()).searchParams.get('ref') === 'HEAD');
   await focusMain(page);
@@ -567,14 +567,8 @@ test('Clear all asks first, then removes every note in this view and leaves othe
 // no notes, and every view's are another's. Its notes used to be stored as none at all, which hid "N in other views".
 test.describe('a view with no range of its own counts the notes in every view', () => {
   test('Branch mode with no base to compare with', async ({ page, repo, revue }) => {
-    // No main, master, origin/main, origin/master or develop; a.txt is edited, for a note in Changes.
-    repo.write('a.txt', 'a\n');
-    repo.commit('base');
-    repo.git('branch', '-m', 'main', 'trunk');
-    repo.switch('topic', true);
-    repo.write('t.txt', 'topic\n');
-    repo.commit('topic work');
-    repo.write('a.txt', 'edited\n');
+    noDefaultBase(repo);
+    repo.write('a.txt', 'edited\n'); // for a note in Changes
     const s = await revue.start();
     await s.annotate({ file: 'a.txt', line: 1, text: 'uncommitted' });
     await s.open(page, 'mode=branch');
