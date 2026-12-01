@@ -1,7 +1,6 @@
 // Go to definition. git grep finds every line that looks like a definition of the clicked name; then the click
-// site (receiver, the file's imports, the enclosing class/impl/function) scores those candidates so the right one
-// can be opened directly. No parsing beyond regexes and brace/indent tracking, so it works at any revision and in
-// any repo, and falls back to a picker when the evidence is a tie.
+// site (receiver, imports, enclosing class/impl) scores those candidates. No parsing beyond regexes and brace/indent
+// tracking; a tie falls back to a picker.
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -92,8 +91,8 @@ fn replace_first(r: &Regex, s: &str, with: &str) -> String {
     }
 }
 
-// Every match replaced by `with` (taken literally). Written out rather than Regex::replace_all, which panics when a
-// pattern with lookaround hits its backtrack limit; here the rest of the text is just left as it is.
+// Every match replaced by `with`. Not Regex::replace_all, which panics when a pattern with lookaround hits its
+// backtrack limit.
 fn replace_all(r: &Regex, s: &str, with: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
@@ -110,7 +109,7 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
 }
 
-// Leading whitespace length, counted like JS `l.length - l.trimStart().length`.
+// Leading whitespace length, in chars.
 fn indent_of(l: &str) -> usize {
     l.chars().count() - l.trim_start().chars().count()
 }
@@ -222,8 +221,8 @@ fn lang_of(p: &str) -> &'static str {
     }
 }
 
-// Each entry is (kind, regex source); NAME (the escape for a private-use character, so it can't clash with anything
-// a pattern means literally) stands for the escaped name as a whole word.
+// Each entry is (kind, regex source); NAME (a private-use character, so it can't clash with anything literal) stands
+// for the escaped name as a whole word.
 const NAME: &str = r"\u{E000}";
 
 fn def_rules(lang: &str) -> &'static [(&'static str, &'static str)] {
@@ -235,32 +234,28 @@ fn def_rules(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("function", r"\b(?:const|let|var)\s+\u{E000}\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[\w$]+)\s*(?::[^=]+)?=>)"),
             ("variable", r"\b(?:const|let|var)\s+\u{E000}\s*(?::[^=]+)?="),
             // Methods: the line starts with the name and ends by opening the body. Skips calls that pass a callback,
-            // like foo(() => {, describe('x', function () { and it('y', async function () {. The return type may be an
-            // object type, `(): { a: number } {`.
+            // like describe('x', function () {. The return type may be an object type, `(): { a: number } {`.
             (
                 "method",
                 r#"^\s*(?:(?:export|default|public|private|protected|static|async|override|abstract|get|set)\s+)*\*?\s*\u{E000}\s*(?:<[^>]*>)?\s*\((?!\s*['"`])(?![^)]*=>)(?![^)]*\bfunction\b)[^;]*\)\s*(?::\s*(?:[^=;{]|\{[^{}]*\})+)?\{\s*(?:\/\/.*)?$"#,
             ),
-            // A method whose parameters go on over the next lines, `name(` or `name(a: string,`: kept only if they
-            // close into a body (definitions() checks, see opens_method), since a call split over lines starts the same.
+            // A method whose parameters go on over the next lines: kept only if they close into a body (opens_method).
             ("methodhead", r"^\s*(?:(?:export|default|public|private|protected|static|async|override|abstract|get|set)\s+)*\*?\s*\u{E000}\s*(?:<[^>]*>)?\s*\([^)]*$"),
             ("method", r"^\s*(?:(?:public|private|protected|static|readonly)\s+)*\u{E000}\s*[:=]\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[\w$]+)\s*=>)"),
             ("variable", r"^\s*(?:(?:public|private|protected|static|readonly|declare)\s+)+\u{E000}\s*[?!]?\s*[:=]"),
             ("export", r"\b(?:module\.)?exports\.\u{E000}\s*="),
             // A TypeScript method signature, `name(args): T;`: kept only inside an interface or an abstract or declared
-            // class (definitions() checks), since a call statement looks the same.
+            // class, since a call statement looks the same.
             ("signature", r"^\s*(?:(?:public|private|protected|static|abstract|readonly)\s+)*\u{E000}\s*\??\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^;{=]+)?;\s*(?:\/\/.*)?$"),
         ],
         "py" => &[
             ("function", r"^\s*(?:async\s+)?def\s+\u{E000}\s*[(\[]"),
             ("class", r"^\s*class\s+\u{E000}\b"),
             ("variable", r"^\u{E000}\s*(?::[^=]+)?=(?!=)"),
-            // Tuple assignment, `a, name, b = …`. Each name before `=` is followed by a comma or the `=`, so the lists
-            // can't be split more than one way.
+            // Tuple assignment, `a, name, b = …`, written so the list can't be split more than one way.
             ("variable", r"^\u{E000}\s*,\s*(?:[A-Za-z_]\w*\s*,\s*)*(?:[A-Za-z_]\w*\s*)?=(?!=)"),
             ("variable", r"^(?:[A-Za-z_]\w*\s*,\s*)+\u{E000}\s*(?:,\s*[A-Za-z_]\w*\s*)*,?\s*=(?!=)"),
-            // Indented `name = …` / `name: T = …` / `name: T`: kept only if it turns out to sit directly in a class
-            // body (checked in definitions(), which then makes it a variable owned by the class).
+            // Indented `name = …` / `name: T`: kept only if it sits directly in a class body.
             ("attribute", r"^\s+\u{E000}\s*(?::[^=]+)?=(?!=)"),
             ("attribute", r"^\s+\u{E000}\s*:[^=]+$"),
         ],
@@ -269,8 +264,8 @@ fn def_rules(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("type", r"^\s*type\s+\u{E000}\b"),
             ("type", r"^\s+\u{E000}\s+(?:struct|interface)\b"),
             ("variable", r"^(?:const|var)\s+\u{E000}\b"),
-            // An item of a grouped `const (` / `var (` block: `Name`, `Name Type`, `Name = …`. Kept only when it really
-            // sits in such a group (definitions() checks), since struct fields and assignments look the same.
+            // An item of a grouped `const (` / `var (` block. Kept only when it really sits in such a group, since struct
+            // fields and assignments look the same.
             ("groupitem", r"^\s+\u{E000}(?:\s+[\w.*\[\]]+)?(?:\s*=.*)?$"),
         ],
         "rs" => &[
@@ -278,8 +273,8 @@ fn def_rules(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("type", r"\b(?:struct|enum|trait|type|union|mod)\s+\u{E000}\b"),
             ("macro", r"\bmacro_rules!\s*\u{E000}\b"),
             ("variable", r"\b(?:const|static)\s+(?:mut\s+)?\u{E000}\s*:"),
-            // An enum variant (`Name,`, `Name(…)`, `Name { … }`) and a struct field (`pub name: T`). Kept only directly
-            // in an enum or struct body (definitions() checks), since match arms, arguments and literals look the same.
+            // An enum variant and a struct field. Kept only directly in an enum or struct body, since match arms,
+            // arguments and literals look the same.
             ("enumitem", r"^\s+\u{E000}\s*(?:[({,]|$)"),
             ("structitem", r"^\s+(?:pub(?:\([^)]*\))?\s+)?\u{E000}\s*:(?!:)"),
         ],
@@ -290,9 +285,8 @@ fn def_rules(lang: &str) -> &'static [(&'static str, &'static str)] {
             // Objective-C: typedef NS_ENUM(NSInteger, Name) {
             ("type", r"\btypedef\s+NS_(?:ENUM|OPTIONS)\s*\([^,)]*,\s*\u{E000}\s*\)"),
             ("function", r"^\s*[\w:]+::\u{E000}\s*\("),
-            // Return type then name( with no ; afterwards (a declaration or call would have one). The leading
-            // whitespace is atomic: the type class below matches whitespace too, and trying every split of a long
-            // indent between the two made each long line cost milliseconds.
+            // Return type then name( with no ; afterwards. The leading whitespace is atomic: the type class matches
+            // whitespace too, and backtracking over a long indent was slow.
             ("function", r"^(?>\s*)(?!(?:return|else|new|throw|case|await|delete|sizeof|yield|goto)\b)[\w*&:<>,~\[\]\s]*[\w*&>\]]\s+[*&]*\s*(?:[\w:]+::)?\u{E000}\s*\([^;]*$"),
         ],
         "sh" => &[("function", r"^\s*(?:function\s+\u{E000}\b|\u{E000}\s*\(\s*\))")],
@@ -305,8 +299,7 @@ fn def_rules(lang: &str) -> &'static [(&'static str, &'static str)] {
 }
 
 // Kinds a rule can only suggest: definitions() keeps them once the block structure confirms them (renaming them to the
-// kind shown) and drops the rest. Python class attributes, Go grouped const/var items, Rust enum variants and struct
-// fields, TypeScript method signatures and methods whose parameters span lines.
+// kind shown) and drops the rest.
 fn provisional(kind: &str) -> bool {
     matches!(kind, "attribute" | "groupitem" | "enumitem" | "structitem" | "signature" | "methodhead")
 }
@@ -314,10 +307,8 @@ fn provisional(kind: &str) -> bool {
 // How many lines a parameter list may span before a methodhead is given up on.
 const MAX_PARAM_LINES: usize = 50;
 
-// Does the parameter list opened on line `at` (0-based) close into a method body, `) {` or `): T {`? A call split over
-// lines (callbacks and all) closes into `)`, `);` or `),` instead. The rule leaves only modifiers before the name, so
-// the line's first `(` opens the list. Strings and comments aren't parsed, so a stray parenthesis in one only loses
-// the method.
+// Does the parameter list opened on line `at` (0-based) close into a method body, `) {` or `): T {`, rather than `)`,
+// `);` or `),` as a call would? The rule leaves only modifiers before the name, so the line's first `(` opens the list.
 fn opens_method(lines: &[&str], at: usize) -> bool {
     let Some(open) = lines.get(at).and_then(|l| l.find('(')) else { return false };
     let (mut parens, mut braces) = (0, 0);
@@ -374,8 +365,7 @@ fn rules_for(lang: &'static str, name: &str) -> Rules {
     rules
 }
 
-// Does `name` appear as a whole word followed by `(` (after optional whitespace)? A plain scan, so rules that need a
-// call shape only run their regex on lines that could match.
+// Does `name` appear as a whole word followed by `(`? A plain scan, so call-shaped rules run only where they could match.
 fn has_call(text: &str, name: &str) -> bool {
     let b = text.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
@@ -396,7 +386,7 @@ fn has_call(text: &str, name: &str) -> bool {
 
 // The kind of definition of `name` on this line, or None.
 fn def_kind(p: &str, text: &str, name: &str) -> Option<&'static str> {
-    // Every rule names the name, so a line without it can't match; this skips the regexes on nearly every line.
+    // Every rule names the name, so this skips the regexes on nearly every line.
     if !text.contains(name) || text.encode_utf16().count() > 400 {
         return None;
     }
@@ -427,7 +417,7 @@ fn text_of(buf: &[u8]) -> Text {
 struct Repo<'a> {
     root: &'a Path,
     rev: Option<String>,
-    // A plain folder: its listing is the file list (see Repo::folder), and whether that listing was cut short.
+    // A plain folder: whether its listing (the file list) was cut short.
     folder: Option<bool>,
     list: Option<Vec<String>>,
     set: HashSet<String>,
@@ -452,7 +442,7 @@ impl<'a> Repo<'a> {
         }
     }
 
-    // A plain folder's working tree, with the files its listing (folder::walk) holds: nothing else is a candidate.
+    // A plain folder: only the files its listing holds are candidates.
     fn folder(root: &'a Path, walk: crate::folder::Walk) -> Self {
         let mut repo = Repo::new(root, None);
         repo.folder = Some(walk.truncated);
@@ -507,8 +497,7 @@ impl<'a> Repo<'a> {
         }
         if self.rev.is_none() {
             for p in want {
-                // Only regular files: a FIFO or a device in the working tree would block the read forever. Checking
-                // the size first also keeps a huge file from being read just to be turned away.
+                // Only regular files (a FIFO would block forever), and the size is checked before reading.
                 let text = crate::paths::real_in_repo(self.root, &p)
                     .ok()
                     .flatten()
@@ -798,8 +787,7 @@ fn click_site(text: &str, line_no: i64, col: i64, name: &str) -> Option<Site> {
             && !(at > 0 && is_word_char(l[at - 1]))
             && !l.get(at + nm.len()).is_some_and(|c| is_word_char(*c))
     };
-    // The page sends `col` as a UTF-16 offset (a JavaScript string index); find the char it points at. Characters
-    // outside the BMP take two units, so after an emoji the two counts differ.
+    // The page sends `col` as a UTF-16 offset (a JavaScript string index); find the char it points at.
     let mut units = 0i64;
     let clicked = (0..=l.len()).find(|&i| {
         let here = units == col;
@@ -875,8 +863,7 @@ fn first_existing(repo: &mut Repo, list: &[Option<String>]) -> Option<String> {
 }
 
 // ---- JS / TS
-// The clause of an import/export ... from: names, braces and commas, and comments between them (stripped before
-// parsing). A block comment can't run past its first */.
+// The clause of an import/export ... from: names, braces, commas and comments (stripped before parsing).
 const JS_CLAUSE: &str = r"((?:[\w$\s{},*]|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/)+?)";
 const JS_EXTS: [&str; 11] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".d.ts", ".vue", ".svelte"];
 
@@ -1455,8 +1442,8 @@ struct RustUses {
     globs: Vec<Vec<String>>,
 }
 
-// Repo files are untrusted, so a `use` tree is walked with an explicit stack (a {{{…}}} nest thousands deep used to
-// overflow the server's stack), groups nested deeper than this are ignored, and so are absurdly long statements.
+// Repo files are untrusted, so a `use` tree is walked with an explicit stack (a deep {{{…}}} nest would overflow the
+// stack), groups nested deeper than this are ignored, and so are absurdly long statements.
 const MAX_USE_DEPTH: usize = 32;
 const MAX_USE_LEN: usize = 4096;
 
@@ -1783,11 +1770,9 @@ impl Hits {
     }
 }
 
-// Lines that may define `name`, from git grep. The output is read as it streams, and the search stopped once
-// MAX_GREP_LINES hits have been seen, so a common name in a huge repo costs bounded time and memory. A plain folder is
-// searched with --no-index (which works outside a repo and doesn't look at .gitignore or into .git) and only its
-// listed files count; once its listing was cut short, git would still search everything, so the listed files are
-// searched in process instead (grep_listed).
+// Lines that may define `name`, from git grep, read as it streams and stopped after MAX_GREP_LINES hits so a common
+// name costs bounded time and memory. A plain folder is searched with --no-index and only its listed files count;
+// once its listing was cut short, git would still search everything, so grep_listed searches the listing instead.
 fn grep_defs(repo: &Repo, name: &str) -> Result<(Vec<Cand>, Hits)> {
     use std::io::BufRead;
     if repo.folder == Some(true) {
@@ -1827,7 +1812,7 @@ fn grep_defs(repo: &Repo, name: &str) -> Result<(Vec<Cand>, Hits)> {
     let mut rec: Vec<u8> = Vec::new();
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     // Records are path\0line\0text\n. A path may hold a newline (never a NUL), so a piece with fewer than three
-    // fields is the start of a record that goes on after the next newline. Anything else that doesn't parse is skipped.
+    // fields goes on after the next newline.
     loop {
         match out.read_until(b'\n', &mut rec) {
             Ok(0) | Err(_) => break,
@@ -1873,10 +1858,9 @@ fn grep_defs(repo: &Repo, name: &str) -> Result<(Vec<Cand>, Hits)> {
     Ok((found, hits))
 }
 
-// The hits git grep -n -I -w -F --max-count=200 would give in a plain folder's listed files, in path order: binary
-// files (a NUL in the first 8000 bytes), files over MAX_FILE_BYTES (which Repo never reads either) and anything that
-// isn't a regular file inside the folder are skipped. Files are read MAX_GREP_READERS at a time, and the search stops
-// at MAX_GREP_LINES hits like git's.
+// The hits git grep -n -I -w -F --max-count=200 would give in a plain folder's listed files, in path order, skipping
+// binary files, files over MAX_FILE_BYTES and anything that isn't a regular file inside the folder. Stops at
+// MAX_GREP_LINES hits like git's.
 fn grep_listed(repo: &Repo, name: &str) -> (Vec<Cand>, Hits) {
     let list = repo.list.as_deref().unwrap_or_default();
     let mut found = Vec::new();
@@ -1906,8 +1890,7 @@ fn grep_listed(repo: &Repo, name: &str) -> (Vec<Cand>, Hits) {
 
 const MAX_GREP_READERS: usize = 16;
 
-// The lines of a working-tree file holding `name` as a whole word, as git grep -w -F matches it: an occurrence with no
-// word character ([A-Za-z0-9_]) right before or after it; the first 200 of them.
+// The first 200 lines of a working-tree file holding `name` as a whole word, as git grep -w -F matches it.
 fn word_lines(root: &Path, p: &str, name: &str) -> Vec<(i64, String)> {
     let Some(buf) = crate::paths::real_in_repo(root, p)
         .ok()
@@ -1949,8 +1932,7 @@ fn defs_in_text(p: &str, text: &str, name: &str) -> Vec<Cand> {
 const MAX_TARGET_FILES: usize = 100;
 
 // Follow resolver targets (and re-exports, a few levels deep) to concrete definitions. A target file that grep saw no
-// hit in can't define the name, or pass it on under that name, so it isn't read: a bare Go name targets every file of
-// its package, and that used to mean reading and scanning all of them.
+// hit in can't define the name or pass it on, so it isn't read.
 fn resolve_targets(repo: &mut Repo, lang: &str, targets: Vec<Target>, hits: &Hits) -> Vec<Cand> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
@@ -1983,7 +1965,7 @@ fn resolve_targets(repo: &mut Repo, lang: &str, targets: Vec<Target>, hits: &Hit
                 d.weight = t.weight;
                 found.push(d);
             }
-            // A provisional match (an indented Python assignment, say) may turn out not to count, so it doesn't stop the search.
+            // A provisional match may turn out not to count, so it doesn't stop the search.
             if only_attributes {
                 for mut n in resolver_follow(lang, repo, &t.path, &text, name, t) {
                     n.weight = n.weight.min(t.weight);
@@ -2168,9 +2150,8 @@ pub fn definitions(root: &Path, rev: Option<&str>, folder: Option<crate::folder:
         from_blocks = Some(blocks);
     }
 
-    // Where each candidate sits: inside a class/impl (a member of that type), or a scope that may hide it. Only the
-    // first MAX_ANALYZED_FILES files are read, so put the clicked file and the files the imports point to first,
-    // then the rest in grep order.
+    // Where each candidate sits: inside a class/impl, or a scope that may hide it. Only MAX_ANALYZED_FILES files are
+    // read: the clicked file and the imports' targets first, then the rest in grep order.
     let mut cands = all_cands;
     // The clicked line itself is where the name is, not where to go.
     if site.is_some() {
@@ -2230,8 +2211,7 @@ pub fn definitions(root: &Path, rev: Option<&str>, folder: Option<crate::folder:
                     }
                 }
                 "enumitem" | "structitem" => {
-                    // A Rust variant or field: directly in an enum (for a variant) or struct/union (for a field) body,
-                    // which is also the type it belongs to.
+                    // A Rust variant or field: directly in an enum or struct/union body, the type it belongs to.
                     let (keyword, kind) = if c.kind == "enumitem" { ("enum", "variant") } else { ("struct|union", "field") };
                     let re = Regex::new(&format!(r"\b(?:{keyword})\s+([A-Za-z_][A-Za-z0-9_]*)")).unwrap();
                     match exec(&re, header).and_then(|m| group(&m, 1).map(String::from)) {
@@ -2294,8 +2274,7 @@ pub fn definitions(root: &Path, rev: Option<&str>, folder: Option<crate::folder:
     }
     let best = cands[0].score;
     let close: Vec<&Cand> = cands.iter().filter(|c| c.score >= best - CONFIDENT_MARGIN).collect();
-    // A lone candidate that scores below zero is a poor match (a method for a bare call, a noise path): show it in
-    // the picker instead of opening it.
+    // A lone candidate that scores below zero is a poor match: show it in the picker instead of opening it.
     Ok(if close.len() == 1 && best >= 0 {
         json!({ "jump": out_json(&cands[0]), "candidates": cands.iter().map(out_json).collect::<Vec<_>>() })
     } else {

@@ -26,9 +26,9 @@ const store = {
   del(k) { try { localStorage.removeItem('revue.' + k); } catch {} },
 };
 
-// User preferences live in cookies, which are scoped by host but not port, so every revue server on
-// 127.0.0.1 shares them. A value saved in localStorage before prefs moved to cookies is moved over on first read.
-// The first read of each pref on a page load rewrites its cookie, so the one-year expiry counts from the last visit.
+// Preferences live in cookies, which are shared across ports, so every revue server on 127.0.0.1 sees them. A value
+// from localStorage (before cookies) is moved over on first read, and each page load's first read rewrites the cookie
+// so the one-year expiry counts from the last visit.
 const renewedPrefs = new Set();
 const readCookie = (k) => {
   try {
@@ -86,18 +86,16 @@ const state = {
 };
 
 // ---------------------------------------------------------------- view intent
-// The intent is the view last asked for. Each request for another view, by the user, an agent or the URL (setMode,
-// applyView, selectCommit, a base pick, a branch picked in Branch mode), makes a new one before its first await, and an
-// intent is replaced, never reused. What its first draw still has to do waits on it: the view to show once its tree is
-// in (`select`), closing the open file (`resetFile`), drawing everything again (`force`, the r key), and a scroll
-// position to restore (`restoreScroll`, Back). See refresh. Data refreshes of the view shown (live updates, r, notes
-// events, Load more) and file-level changes (a file pick, j/k, Esc, f, layout, context) work within the current intent.
-// `settled`: state holds the intent's whole range (see setMode and applyView); until it does, a live update only notes
-// that it is `due` (run, reloadAll), and notes that changed that they are (`notesDue`, loadNotes); settle() loads them.
-// `drawn`: a refresh has drawn it. `shown`: a render of it is on the page (renderMain), so the rows there are its own:
-// until then notes aren't put on them, and Clear all, which clears the notes of the view asked for, is disabled.
-// `drawer`: the narrow windows' drawer was open when the view was asked for (Back, a link, an agent), so showing it
-// closes the drawer (refresh); one opened while the view loads, as the page's first view does, stays open.
+// The intent is the view last asked for. Each request for another view (setMode, applyView, selectCommit, a base or
+// branch pick) makes a new one before its first await; an intent is never reused. What its first draw still has to do
+// waits on it: `select`, `resetFile`, `force` (r) and `restoreScroll` (Back); see refresh. Live updates of the view
+// shown and file-level changes (a file pick, j/k, Esc, f, layout, context) work within the current intent.
+// `settled`: state holds the intent's whole range; until then a live update only notes that it is `due`, and changed
+// notes `notesDue`, for settle() to load.
+// `drawn`: a refresh has drawn it. `shown`: a render of it is on the page, so the rows are its own; until then notes
+// aren't put on them and Clear all is disabled.
+// `drawer`: the drawer was open when the view was asked for, so showing it closes the drawer; one opened while it loads
+// stays open.
 let intent;
 function newIntent(o = {}) {
   // Read from the page itself: the first intent is made before drawerOpen is defined.
@@ -112,11 +110,10 @@ function markShown(it) {
   if (it === intent) syncClearAll();
 }
 newIntent();
-// Orders the answers of one kind of request (`name`) within the intent. fresh(): nothing newer has started (renders,
-// the commit list). apply(): nothing newer has been applied (data: the tree, notes, info), and marks this one applied,
-// so a newer request that fails never strands an older answer. Both are false once the intent is replaced, except for
-// what belongs to the page rather than a view ({ page: true }: info, the commit list). { peek } takes no number of its
-// own: fresh() then says whether anything started since.
+// Orders the answers of one kind of request within the intent. fresh(): nothing newer has started (renders). apply():
+// nothing newer has been applied (the tree, notes, info), and marks this one applied, so a newer request that fails
+// never strands an older answer. Both are false once the intent is replaced, unless { page: true } (info, the commit
+// list). { peek } takes no number: fresh() then says whether anything started since.
 const pageSeq = {};
 function ticket(name, { page = false, peek = false } = {}) {
   const it = intent, r = (page ? pageSeq : it.seq)[name] ??= { started: 0, applied: 0 };
@@ -132,10 +129,9 @@ function rangeParams() {
   return p;
 }
 // params: an object (its keys replace range params), or [key, value] pairs / URLSearchParams for repeated keys.
-// signal: an AbortSignal that cancels the request. Nothing passes one yet: an answer for a view the page left is ignored
-// rather than cancelled (see the intent), and promises shared by several callers must never get one.
-// range: the view's range params to ask with, when not the one in state (an overview section's, kept from when it was
-// drawn, for a request made after an await).
+// signal: unused so far: an answer for a view the page left is ignored rather than cancelled, and promises shared by
+// several callers must never get one.
+// range: the range params to use instead of state's (an overview section's, asked after an await).
 async function api(pathname, params = {}, signal = undefined, range = rangeParams()) {
   const q = new URLSearchParams(range);
   if (Array.isArray(params) || params instanceof URLSearchParams) for (const [k, v] of params) q.append(k, v);
@@ -174,17 +170,15 @@ function parseView(p) {
   };
 }
 const hashView = () => parseView(new URLSearchParams(location.hash.slice(1)));
-// A plain folder (/api/info's `git` is false) has one view of its files on disk: whatever mode, commit or branch a view
-// names (an old link, Back to an entry from before, an agent) opens the same file there, on its one side.
+// A plain folder (/api/info's `git` is false) has one view of its files: whatever mode, commit or branch a view names
+// opens the same file, on its one side.
 const isFolder = () => state.info?.git === false;
 const folderView = (v) => ({ ...v, mode: 'folder', ref: null, base: null, head: 'HEAD', side: 'new' });
 
 // Show a view: switch mode or branch if needed, and the file once the view's tree is in. `scroll` restores a position
-// (Back). A branch comparison without a base compares with the default one, as setMode does on a mode change; while the
-// page loads that waits for /api/info, which names it (the intent is unsettled until then). Nothing is drawn before
-// info is in either way (refresh).
-// The view is a new intent's `select` either way (see refresh), so it draws only what came last: a newer view, mode
-// change, file pick or commit pick replaces it, and a live update whose load overtakes this one's draws it.
+// (Back). A branch comparison without a base uses the default one, which may wait for /api/info.
+// The view is a new intent's `select`: a newer view or pick replaces it, and a live update whose load overtakes this
+// one's draws it.
 async function applyView(v, scroll = null) {
   closePicker();
   if (isFolder()) v = folderView(v);
@@ -235,9 +229,8 @@ function highlightLines(text, lang) {
   out.push(cur);
   return out;
 }
-// Wrap the character ranges [start, end) (sorted, not overlapping) of a line's highlighted HTML in <mark>, across
-// syntax spans: each run of text inside a range gets its own <mark>, inside whatever span holds it. Offsets count
-// characters of the line's text, so an entity (&amp;) is one character and is never cut.
+// Wrap the character ranges [start, end) (sorted, not overlapping) of a line's highlighted HTML in <mark>, one per run
+// of text inside a syntax span. Offsets count characters of the text, so an entity (&amp;) is never cut.
 function markHtml(html, ranges) {
   if (!ranges.length) return html;
   let out = '', pos = 0, ri = 0, m;
@@ -261,20 +254,19 @@ function markHtml(html, ranges) {
   }
   return out;
 }
-// Intraline marks: what changed inside a removed line and the added line it pairs with, word by word.
-// Only the middle of a pair (past the tokens both lines start and end with) is compared token by token; a middle over
-// MARK_TOKENS tokens is marked whole instead. Blocks with more than MARK_PAIRS candidate pairs pair by position.
+// Intraline marks, word by word. Only the middle of a pair (past the tokens both lines start and end with) is compared;
+// a middle over MARK_TOKENS tokens is marked whole, and blocks with more than MARK_PAIRS candidate pairs pair by
+// position.
 const MARK_TOKENS = 200, MARK_PAIRS = 400;
 const lineTokens = (s) => s.match(/[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu) || [];
 const solidLen = (s) => s.replace(/\s/g, '').length;
-// A line's tokens and how often each non-whitespace one occurs, worked out once per line of a change block.
 function lineInfo(text) {
   const tokens = lineTokens(text), counts = new Map();
   for (const t of tokens) if (t.trim()) counts.set(t, (counts.get(t) || 0) + 1);
   return { text, tokens, counts, solid: solidLen(text) };
 }
-// A lower bound on how much of x's non-whitespace text no comparison with y can match: only equal tokens match, so
-// every copy of a token beyond what y has stays changed. Cheap, and it rules out most unrelated pairs.
+// A lower bound on how much of x's non-whitespace text no comparison with y can match (only equal tokens match). Cheap,
+// and it rules out most unrelated pairs.
 function unmatchedAtLeast(x, y) {
   let n = 0;
   for (const [t, c] of x.counts) { const d = c - (y.counts.get(t) || 0); if (d > 0) n += d * t.length; }
@@ -286,9 +278,8 @@ function trimmedRange(text, s, e) {
   while (e > s && /\s/.test(text[e - 1])) e--;
   return s < e ? [[s, e]] : [];
 }
-// The changed character ranges of lines x and y (from lineInfo), from a longest common subsequence of their tokens.
-// Ranges only whitespace apart are merged, so "foo bar" is one mark, not two, and whitespace alone (a re-indent) is
-// never marked.
+// The changed character ranges of lines x and y, from a longest common subsequence of their tokens. Ranges only
+// whitespace apart are merged, and whitespace alone (a re-indent) is never marked.
 function changedRanges(x, y) {
   const a = x.text, b = y.text, X = x.tokens, Y = y.tokens;
   let p = 0, s = 0, start = 0, tail = 0;
@@ -382,17 +373,16 @@ function worthMarking(text, ranges) {
   const solid = solidLen(text);
   return solid > 0 && changedLen(text, ranges) <= solid * MARK_MAX;
 }
-// What changed in a removed and an added line (from lineInfo) and how alike they are (score, 0 to 1), or null when
-// they are too different to mark. Most such pairs are ruled out before their tokens are compared.
+// What changed in a removed and an added line, and how alike they are (score, 0 to 1), or null when they are too
+// different to mark.
 function markPair(d, a) {
   if (unmatchedAtLeast(d, a) > d.solid * MARK_MAX || unmatchedAtLeast(a, d) > a.solid * MARK_MAX) return null;
   const r = changedRanges(d, a);
   if (!worthMarking(d.text, r.a) || !worthMarking(a.text, r.b)) return null;
   return { ...r, score: 1 - (changedLen(d.text, r.a) + changedLen(a.text, r.b)) / (d.solid + a.solid) };
 }
-// Pair a change block's removed lines with its added lines, keeping their order and taking the pairing with the
-// most likeness overall, so a line inserted among edited ones doesn't shift every pair after it.
-// Returns [delIndex, addIndex, ranges] for each pair worth marking.
+// Pair a change block's removed and added lines in order, taking the pairing with the most likeness overall, so a line
+// inserted among edited ones doesn't shift every pair after it. Returns [delIndex, addIndex, ranges].
 function pairLines(dels, adds) {
   const n = dels.length, m = adds.length;
   if (n * m > MARK_PAIRS) {
@@ -414,9 +404,8 @@ function pairLines(dels, adds) {
   return out;
 }
 
-// Work a parsed diff out once for either layout: each line's highlighted HTML with its intraline marks, and each
-// hunk's context lines and change blocks with their pairs. Done in place, once; the diff cache keeps the result, so
-// a layout switch only builds the table again.
+// Work a parsed diff out once, in place, for either layout: each line's highlighted, marked HTML, and each hunk's
+// context lines and paired change blocks. The diff cache keeps it, so a layout switch only builds the table.
 function prepareDiff(parsed, path) {
   if (parsed.prepared) return parsed;
   const lang = langFor(path);
@@ -436,8 +425,7 @@ function prepareDiff(parsed, path) {
   return parsed;
 }
 
-// Built as one HTML string and parsed once, which is several times faster than a node per cell. Repo text goes in
-// only escaped (line HTML comes from highlightLines, which escapes it); line numbers go in as they are.
+// One HTML string parsed once: several times faster than a node per cell. Repo text goes in only escaped.
 function renderDiffTable(parsed, path, layout) {
   prepareDiff(parsed, path);
   const split = layout === 'split', cols = split ? 6 : 4;
@@ -468,8 +456,8 @@ function renderDiffTable(parsed, path, layout) {
         continue;
       }
       if (split) {
-        // Paired lines share a row, so a mark's partner sits beside it. The lines between two pairs fill rows side by
-        // side, with an empty cell where one side has fewer.
+        // Paired lines share a row; the lines between two pairs fill rows side by side, with an empty cell where one
+        // side has fewer.
         const row = (i, j) => {
           const d = b.dels[i], a = b.adds[j];
           out.push(tr(null, d?.o, a?.n),
@@ -507,7 +495,6 @@ function buildTree(files = state.tree.files, onlyChanged = changedOnly(), filter
     let node = root;
     for (let i = 0; i < parts.length - 1; i++) {
       let next = node.children.get(parts[i]);
-      // The folder's path is its parent's plus its name, built only when the folder is first seen.
       if (!next) node.children.set(parts[i], next = { name: parts[i], path: node.path ? node.path + '/' + parts[i] : parts[i], dir: true, children: new Map(), changed: 0 });
       node = next;
       if (ch) node.changed++;
@@ -534,8 +521,7 @@ function buildTree(files = state.tree.files, onlyChanged = changedOnly(), filter
 
 const collator = new Intl.Collator(undefined, { numeric: true }); // much faster than localeCompare with options
 
-// Derived from state.tree once per tree, not on every lookup: with thousands of files, a scan per link
-// or per keypress adds up.
+// Derived from state.tree once per tree rather than scanned on every lookup, which adds up with thousands of files.
 const perTree = (name, make) => {
   const c = perTree.cache[name];
   if (c?.tree === state.tree) return c.value;
@@ -550,9 +536,8 @@ function sortedKids(node) {
   return [...node.children.values()].sort((a, b) => (b.dir - a.dir) || collator.compare(a.name, b.name));
 }
 
-// Changed files in tree order. The tree is built from the changed paths only (every change is in
-// files), so the order, folder compaction included, is the "Changed only" tree's. Sorted like
-// files, so names the collator ties ("a01", "a1") keep the same order too.
+// Changed files in the "Changed only" tree's order, folder compaction included, sorted like files so names the collator
+// ties ("a01", "a1") keep their order.
 function orderedChangedFiles() {
   return perTree('ordered', () => {
     const out = [];
@@ -572,8 +557,8 @@ function orderedFiles() {
   });
 }
 
-// A filter shows at most FILTER_ROWS rows: one letter can match nearly every file of a big repo, and building tens of
-// thousands of rows freezes the page for no use. The rest is counted in a last row.
+// One letter can match nearly every file, and tens of thousands of rows freeze the page: the rest is counted in a last
+// row.
 const FILTER_ROWS = 2000;
 function renderTree() {
   state.treeDirty = false;
@@ -583,11 +568,10 @@ function renderTree() {
   el.textContent = '';
   const root = buildTree();
   const forceOpen = !!state.filter || changedOnly();
-  // Unchanged files and folders are muted, except in a plain folder, where nothing changed and every file is the point.
+  // Unchanged files are muted, except in a plain folder, where nothing changed.
   const dim = state.mode === 'folder' ? '' : ' dim';
   const cap = state.filter ? FILTER_ROWS : Infinity;
   let rows = 0, more = 0;
-  // Clicks are handled once for the whole tree (wireTree), so rows carry no listeners.
   const walk = (node, depth, into) => {
     for (const c of sortedKids(node)) {
       // "Changed only" and filters show folders open unless closed by hand.
@@ -630,8 +614,7 @@ function renderTree() {
   const stop = keep || el.querySelector('.node.sel') || el.querySelector('.node');
   if (stop) { stop.tabIndex = 0; if (keep) keep.focus({ preventScroll: true }); }
   if (!el.children.length) el.append(h('div', { class: 'placeholder' }, state.filter ? 'No matching files' : needsBase() ? 'Choose a base branch' : changedOnly() ? 'No changes' : 'Empty'));
-  // The scroll position isn't written back: the rows were replaced without a layout in between, so it never moved,
-  // and writing it would force a layout of the whole tree right away.
+  // The scroll position isn't written back: it never moved, and writing it would force a layout of the whole tree.
   if (state.mode === 'folder') {
     const files = state.tree.files.length;
     $('#summary').textContent = `${count}${state.tree.truncated ? '+' : ''} file${files === 1 ? '' : 's'}`;
@@ -643,17 +626,14 @@ function renderTree() {
   $('#summary').innerHTML = n ? `${n} file${n > 1 ? 's' : ''} <span class="stat"><span class="a">+${adds}</span> <span class="d">−${dels}</span></span>` : 'no changes';
 }
 
-// A binary change, as git's numstat gives one: no line counts at all. An untracked text file too large to count has
-// add null too, but del 0: it is text (uncountedChange).
+// A binary change, as git's numstat gives one: no line counts. An untracked text file too large to count has del 0.
 const binaryChange = c => c.add == null && c.del == null;
-// An untracked file the server didn't count (add null, del 0): a text file over 2 MB, which it doesn't diff either
-// (/api/diff says tooLarge, and the page "File too large to display"), or one it couldn't read. A nested repo with no
-// commits (`dir/`, the only path that ends in a slash) has no count either, but has its diff, a header.
+// An untracked file the server didn't count (add null, del 0): a text file over 2 MB, which it doesn't diff either, or
+// one it couldn't read. A nested repo with no commits (`dir/`) has no count either, but has a diff.
 const uncountedChange = (path, c) => c.status === '?' && c.add == null && c.del === 0 && !path.endsWith('/');
 // Changes whose diff has no text to draw, so context and layout don't apply to it.
 const noTextDiff = (path, c) => binaryChange(c) || uncountedChange(path, c);
-// A diff too big to draw with the rest: over 1500 changed lines, or one too large to count. Its overview section starts
-// collapsed, and its diff is only fetched once it is opened.
+// Over 1500 changed lines, or too large to count: its overview section starts collapsed and is fetched once opened.
 const bigChange = (path, c) => (c.add || 0) + (c.del || 0) > 1500 || uncountedChange(path, c);
 
 function statText(c, cls = 'stat') {
@@ -675,9 +655,8 @@ function expandTo(path) {
 
 const nodeKey = (n) => n.dataset.path != null ? 'f:' + n.dataset.path : 'd:' + n.dataset.dir;
 
-// One listener for every row (a filter can show thousands): a folder opens or closes, a file opens. In a plain folder,
-// opening a folder (a click, Enter or Space) also shows its README, the way a folder's page does on a forge; a folder
-// without one only opens. Closing one, and the arrow keys (listKeys, which only open and close), never change the view.
+// One listener for every row (a filter can show thousands). In a plain folder, opening a folder (a click, Enter or
+// Space) also shows its README; closing one, and the arrow keys, never change the view.
 function onTreeClick(e) {
   const n = e.target.closest('.node');
   if (!n) return;
@@ -695,8 +674,8 @@ function toggleDir(n) {
   renderTree();
 }
 
-// A folder's README in a plain folder, found in the tree already loaded: README.md, then README, then any readme.*
-// (whatever its case, the first in tree order), then index.md. `dir` is '' for the root, which the page opens on.
+// A plain folder's README, from the tree: README.md, then README, then any readme.* (first in tree order), then
+// index.md. `dir` is '' for the root.
 function readmeIn(dir) {
   const prefix = dir ? dir + '/' : '', names = new Set(), other = [];
   for (const p of state.tree.files) {
@@ -710,8 +689,7 @@ function readmeIn(dir) {
   return pick == null ? null : prefix + pick;
 }
 
-// Move the selection highlight to state.file without rebuilding the tree. False when its row isn't
-// shown (filtered out, or in a folder that has to open first).
+// Move the highlight without rebuilding the tree. False when its row isn't shown (filtered out, or in a closed folder).
 function markSelected() {
   const tree = $('#tree');
   for (const n of tree.querySelectorAll('.node.sel')) { n.classList.remove('sel'); n.setAttribute('aria-selected', 'false'); }
@@ -730,9 +708,8 @@ function rovingStop(list, sel, node) {
   node.tabIndex = 0;
 }
 
-// Arrow keys move between the items of a list (tree rows, commits), Home/End jump to its ends, and
-// Enter or Space activate the focused one. In the tree (the WAI-ARIA tree pattern), Right opens a folder and then
-// moves into it, and Left closes an open folder or else moves up to the row's folder.
+// Arrows, Home/End and Enter/Space in a list (tree rows, commits). In the tree (the WAI-ARIA tree pattern), Right opens
+// a folder and then moves into it, and Left closes an open folder or else moves up to its folder.
 function listKeys(list, sel, e) {
   const item = e.target.closest(sel);
   if (!item || !list.contains(item)) return;
@@ -753,10 +730,9 @@ function listKeys(list, sel, e) {
   else return;
   e.preventDefault();
 }
-// Expand the folders of changes that are new since the last refresh (all of them, and the selected
-// file's, in a new range) so edits are visible without clicking. Folders the user closed stay closed.
-// At most AUTO_EXPAND new changes open folders per refresh, so thousands of new files (an unignored
-// node_modules) don't unfold the whole tree.
+// Open the folders of changes new since the last refresh (all of them, and the selected file's, in a new range) so
+// edits are visible; folders closed by hand stay closed. At most AUTO_EXPAND per refresh, so an unignored node_modules
+// doesn't unfold the whole tree.
 const AUTO_EXPAND = 200;
 function expandChanged() {
   const range = [state.mode, state.ref, state.base, state.head].join('|');
@@ -779,9 +755,8 @@ function cssPx(name) {
   return cssSizes.get(name);
 }
 
-// Split needs about SPLIT_MIN_CH characters a side. When #main is narrower, diffs are unified without changing the
-// saved preference, and the layout control says why. So they are while long lines don't wrap (w): a split row would
-// put the new side past the old side's longest line, thousands of pixels to the right.
+// Split needs about SPLIT_MIN_CH characters a side. When #main is narrower, or long lines don't wrap (a split row would
+// put the new side past the old side's longest line), diffs are unified without changing the saved preference.
 const SPLIT_MIN_CH = 60;
 let chWidth = 0;
 function isNarrow() {
@@ -809,9 +784,8 @@ function setLayout(layout) {
   state.layout = layout; prefs.set('layout', layout); syncControls(); relayout();
 }
 
-// Draw the main pane again in another layout at the same place. The key changes with the layout, which would otherwise
-// scroll to the top, and the two layouts differ in height, so in the overview the section at the top of the pane is
-// put back where it was rather than the pixel offset (which drifted by several files per switch).
+// Draw the main pane again in another layout at the same place. The key changes, which would otherwise scroll to the
+// top, and the layouts differ in height, so the overview restores the section at the top rather than the pixel offset.
 function relayout() {
   const main = $('#main'), top = () => main.getBoundingClientRect().top;
   const at = state.file ? null : [...main.querySelectorAll(':scope > .section')].find(s => s.getBoundingClientRect().bottom > top());
@@ -823,8 +797,8 @@ function relayout() {
   });
 }
 
-// The controls follow the width at once, but the diffs are redrawn only once it has settled for NARROW_SETTLE ms, so
-// dragging the sidebar or the window back and forth across the threshold doesn't reload every diff each time.
+// Diffs are redrawn only once the width has settled, so dragging across the threshold doesn't reload every diff each
+// time.
 const NARROW_SETTLE = 200;
 function wireNarrow() {
   state.narrow = isNarrow();
@@ -836,8 +810,8 @@ function wireNarrow() {
     syncControls();
     clearTimeout(timer);
     timer = setTimeout(() => {
-      // Nothing to do when the layout ended where it was last drawn (or another render already drew it), or before
-      // the page's first render has started (no key yet): that render draws the layout of the moment.
+      // Nothing to do when the layout ended where it was last drawn, or before the first render has started (no key
+      // yet), which draws the layout of the moment.
       const drawn = $('#main').dataset.key;
       if (drawn === undefined || drawn === key()) return;
       relayout();
@@ -845,8 +819,7 @@ function wireNarrow() {
   }).observe($('#main'));
 }
 
-// w: wrap long lines (the default), or keep each line on one row and scroll each diff sideways (unified only, see
-// splitBlocked).
+// w: wrap long lines (the default), or scroll each diff sideways (unified only, see splitBlocked).
 const applyWrap = () => $('#main').classList.toggle('nowrap', !state.wrap);
 function setWrap(wrap) {
   const before = diffLayout();
@@ -860,7 +833,6 @@ function setWrap(wrap) {
 const OVERVIEW_PAGE = 200;
 let overviewLimit = OVERVIEW_PAGE;
 
-// The path with its folder muted and the file name in bold.
 function pathParts(path) {
   const i = path.lastIndexOf('/');
   return [i >= 0 ? h('span', { class: 'dir' }, path.slice(0, i + 1)) : null, h('span', { class: 'base' }, path.slice(i + 1))];
@@ -878,10 +850,9 @@ function fileHead(path, change, before = [], after = []) {
     ...after);
 }
 
-// Diffs already parsed and highlighted, by request (range, path, the change's version tag and context), so switching
-// the layout, going back to a diff or a live update that didn't touch it draws its table again without fetching or
-// highlighting it. The tag moves whenever the diff could, so an entry never goes stale. The least recently used
-// entries go once the diffs held add up to DIFF_CACHE_CHARS.
+// Parsed, highlighted diffs by range, path, version tag and context, so a layout switch, going back, or a live update
+// that didn't touch the file draws without fetching or highlighting. The tag moves whenever the diff could, so an entry
+// never goes stale. The least recently used go past DIFF_CACHE_CHARS.
 const DIFF_CACHE_CHARS = 8_000_000;
 const diffCache = new Map(); // key -> { parsed, size }
 let diffCacheChars = 0;
@@ -909,25 +880,24 @@ function cacheDiff(key, diff) {
   }
   return parsed;
 }
-// A file's diff as /api/diffs gives it: its text, or, for an untracked text file over 2 MB, which the server doesn't
-// diff, {tooLarge: true, size}. diffOf takes /api/diff's answer ({diff}, or {diff: null, tooLarge, size}) to the same.
+// A file's diff as /api/diffs gives it: its text, or {tooLarge: true, size} for an untracked text file over 2 MB, which
+// the server doesn't diff. diffOf brings /api/diff's answer to the same.
 const diffOf = (res) => res.tooLarge ? { tooLarge: true, size: res.size } : res.diff;
 const isDiff = (d) => typeof d === 'string' || d?.tooLarge === true;
-// One file's diff, parsed, from the cache or the server.
 async function fetchDiff(path, change) {
   const key = diffKey(path, change);
   const parsed = cachedDiff(key);
   if (parsed) return parsed;
   return cacheDiff(key, diffOf(await api('/api/diff', { path, old: change.oldPath || '', status: change.status, context: state.context })));
 }
-// git lists a repo nested in the work tree as one untracked `dir/`, the only path that ends in a slash. The server
-// shows it as the commit git would add for it, so one with no diff has no commit yet, which git can't add.
+// git lists a nested repo as an untracked `dir/`, the only path ending in a slash. The server shows the commit git
+// would add for it, so one with no diff has no commit yet.
 function emptyDiffText(path, change) {
   return change?.status === '?' && path.endsWith('/') ? 'Nested git repository with no commits yet' : 'No textual changes';
 }
 
-// parsed: from parseDiff (cacheDiff), or the diff text. imgs: a binary change's images (changeImages), drawn in place
-// of its placeholder; in an overview section they are capped in height.
+// parsed: from cacheDiff, or the diff text. imgs: a binary change's images (changeImages), capped in height in the
+// overview.
 function showDiff(container, path, change, parsed, imgs = null) {
   if (typeof parsed === 'string') parsed = parseDiff(parsed);
   container.textContent = '';
@@ -941,8 +911,7 @@ function showDiff(container, path, change, parsed, imgs = null) {
 }
 
 // ---------------------------------------------------------------- target lines and notes
-// Each side's rows in a diff table or file view (both carry data-o/data-n) as [line, row] in line order, made once
-// for looking up many line ranges: a scan of every row per note was slow on big files.
+// Each side's rows as [line, row] in line order, made once for many lookups (a scan per note was slow on big files).
 function rowIndex(scope) {
   const index = { old: [], new: [] };
   for (const r of scope.querySelectorAll('tr[data-o], tr[data-n]')) {
@@ -971,21 +940,19 @@ function markTarget(scope, side) {
   return rows;
 }
 
-// How much of the top of #main the sticky file header over el covers, plus a little air. It is measured, not assumed:
-// in narrow windows the header's controls wrap onto a second row.
+// How much of #main the sticky file header over el covers, plus a little air. Measured, since narrow windows wrap the
+// header onto two rows.
 function headClearance(el) {
   const head = el.closest('.section')?.querySelector('.file-head') || $('#main .file-head');
   return (head ? head.getBoundingClientRect().height : 0) + 8;
 }
-// Scroll #main so that el starts just below the sticky file header.
 function scrollBelowHead(el) {
   const main = $('#main');
   main.scrollTop += el.getBoundingClientRect().top - main.getBoundingClientRect().top - headClearance(el);
 }
 
-// Center a range of rows in the part of #main below the sticky header, or put its top just below the header if it
-// doesn't fit. It is dropped when the view changed or its rows were replaced by then; a render that kept them (a live
-// update that changed nothing) doesn't stop it.
+// Center a range of rows below the sticky header, or put its top just below it if it doesn't fit. Dropped when the view
+// changed or its rows were replaced by then.
 function scrollToRows(rows) {
   const view = $('#main').dataset.key;
   requestAnimationFrame(() => {
@@ -1005,8 +972,8 @@ function notesFor(path, change) {
 
 const noteLines = (n) => `line${n.endLine ? `s ${n.line}–${n.endLine}` : ' ' + n.line}${n.side === 'old' ? ' (before)' : ''}`;
 
-// This view's notes in file and line order: the order Next and the toolbar's count step through. Sorted once per
-// notes list, with each note's place in it by id.
+// This view's notes in file and line order (what Next and the toolbar's count step through), sorted once per notes
+// list.
 const sortedOnce = () => {
   if (sortedOnce.cache?.notes !== state.notes) {
     const list = [...state.notes].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
@@ -1033,10 +1000,9 @@ function noteBox(n, extra = null, tag = false) {
     h('div', { class: 'note-text' }, n.text));
 }
 
-// Put each note under the last line it covers, on the side it is about. In a split diff the note sits in that side's
-// half, and notes on both sides of the same line share a row; in the unified layout it spans the row with an old/new
-// tag. Only that side's line numbers are marked. Notes whose lines aren't shown (outside the diff's hunks, or past the
-// end of the file) go in a strip at the top, with a link to the file view.
+// Put each note under the last line it covers, on its side: in a split diff in that side's half (notes on both sides of
+// a line share a row), in unified across the row with an old/new tag. Notes whose lines aren't shown go in a strip at
+// the top.
 function addNotes(container, path, change, side, linkMissing) {
   const missing = [];
   let index = null;
@@ -1062,8 +1028,8 @@ function addNotes(container, path, change, side, linkMissing) {
     : null))));
 }
 
-// A split row is old number, sign, code, then the same for new. The first note row under `last` whose half for this
-// side is still empty takes the note, so an old and a new note on the same line end up side by side.
+// The first note row under `last` whose half for this side is empty takes the note, so an old and a new note on the
+// same line sit side by side.
 function placeSplitNote(last, n) {
   const half = n.side === 'old' ? 0 : 1;
   let row = last;
@@ -1077,10 +1043,8 @@ function placeSplitNote(last, n) {
   row.after(h('tr', { class: 'note split-note' }, ...cells));
 }
 
-// This view's notes, plus a summary of the views that have notes of their own (`others`), and a ticket, taken as the
-// request starts, for storeNotes. A view with no range (see noRange) has no notes of its own, and every view's are
-// another's: the summary is the one seen from no view (all=1). Its notes used to be stored as none at all, which hid
-// "N in other views" there.
+// This view's notes, the summary of other views with notes (`others`), and a ticket for storeNotes. A view with no
+// range (noRange) has no notes of its own, so its summary is the one seen from no view (all=1).
 async function fetchNotes(params = {}) {
   const t = ticket('notes');
   try {
@@ -1089,11 +1053,10 @@ async function fetchNotes(params = {}) {
     return { notes: r.notes, others: r.others || [], t };
   } catch { return { notes: [], others: [], t }; }
 }
-// The notes come with every tree (loadTree) and on their own after they changed (loadNotes), and the answers can come
-// in in any order: an agent that edits a file and annotates it at once gets the notes loaded for the new note before
-// the live update's slower tree, whose notes are from before it. So an answer is stored only when no request for the
-// same view that started after it has had its answer stored: the newest request's answer wins. An answer for a view
-// left meanwhile is never stored. Returns whether it stored them.
+// The notes come with every tree and on their own after they changed, and the answers can come in any order: an agent
+// that edits and annotates at once gets the new note before the live update's slower tree, whose notes are older. So an
+// answer is stored only when no newer request for the same view has stored its own, and never for a view left
+// meanwhile.
 function storeNotes({ notes, others, t }) {
   if (!t.apply()) return false;
   state.notes = notes; state.otherNotes = others;
@@ -1103,11 +1066,9 @@ function storeNotes({ notes, others, t }) {
   renderNotesBar();
   return true;
 }
-// This view's notes again, after they changed (an `annotations` event, a clear). While the view asked for last doesn't
-// hold its whole range yet (History waiting for its commit list), they are only noted as due, and loaded once it does
-// (settle): loaded before, they were the half-set range's. Stored, they go on the rows (the caller's reapplyNotes, and
-// the tree's counts) only once the view is shown: until then the rows on the page are the last view's, and the view's
-// first draw puts its notes on its own. Returns whether they are to go on the rows.
+// This view's notes again, after they changed. While the intent isn't settled they are only noted as due (settle loads
+// them), and they go on the rows only once the view is shown, since until then the rows are the last view's. Returns
+// whether they are to go on the rows.
 async function loadNotes() {
   const it = intent;
   if (!it.settled) { it.notesDue = true; return false; }
@@ -1116,16 +1077,15 @@ async function loadNotes() {
   return true;
 }
 
-// After the notes changed (an agent added one, or one was dismissed), put them on the rows already on
-// the page instead of rendering it again: that would refetch and re-highlight every diff or the whole file.
+// Put changed notes on the rows already shown instead of rendering again, which would refetch and re-highlight every
+// diff.
 function reapplyNotes() {
   const main = $('#main');
   if (main._shown) main._shown.notes = notesSig();
   for (const el of main.querySelectorAll('tr.note, .notes-missing')) el.remove();
   for (const c of main.querySelectorAll('td.noted')) c.classList.remove('noted');
   if (!state.file) {
-    // A section showing a diff (its own, or the one carried over from the last render) gets the notes
-    // now; one still waiting for its first diff gets them when it loads.
+    // A section showing a diff gets the notes now; one still waiting for its first diff gets them when it loads.
     for (const sec of main.querySelectorAll('.section')) {
       if (sec._body?.querySelector('table') || (!sec._load && !sec._body?.querySelector('.skeleton'))) {
         addNotes(sec._body, sec.dataset.path, sec._change, null, true);
@@ -1152,8 +1112,8 @@ async function clearNotes(body) {
   if (await loadNotes()) reapplyNotes();
 }
 
-// Notes belong to the view they were left in (a commit, a branch comparison, the working tree), so other views'
-// notes are only counted here, with a button that opens them.
+// Notes belong to the view they were left in, so other views' notes are only counted here, with a button that opens
+// them.
 function renderNotesBar() {
   const n = state.notes.length, others = state.otherNotes || [];
   const elsewhere = others.reduce((s, o) => s + o.count, 0);
@@ -1204,16 +1164,12 @@ function jumpToLines(path, { line, endLine = null, side = 'new' }, view = null) 
   selectFile(path, { line, endLine, side, view });
 }
 
-// What #main shows (`main._shown`, set when a render is put on the page): the view's key(), the open file's tag and
-// the data it was drawn from, the notes it carries, and whether it is an overview with sections. A render of the same
-// view (a live update, j/k onto the same file) changes only what changed: the overview is updated in place
-// (updateOverview), and an open file whose tag is unchanged, or whose refetched text is what is shown, is left alone.
-// force (the r key) draws everything again.
+// What #main shows (`main._shown`): the view's key(), the open file's tag and the data it was drawn from, the notes,
+// and whether it is an overview. A render of the same view changes only what changed; force (r) draws everything again.
 const notesSig = () => JSON.stringify(state.notes);
-// The selected file's version: its change's tag from /api/tree. In History and Branch mode a file without a change
-// can only change with the compared refs, which come with a `git` live update. In Changes mode it has no tag (null):
-// an ignored file, or one an agent opened, can change with no entry in the tree, so it is refetched every time and
-// kept only when the data is the same. So is every file of a plain folder, which has no changes.
+// The selected file's version: its change's tag. In History and Branch mode a file without a change changes only with
+// the refs, which come with a `git` live update. In Changes mode and a plain folder it has no tag: an ignored file, or
+// one an agent opened, can change with no entry in the tree, so it is refetched and kept when the data is the same.
 const fileTag = () => {
   const c = state.tree.changes[state.file];
   if (c) return `${c.status}|${c.oldPath || ''}|${c.v}`;
@@ -1221,7 +1177,7 @@ const fileTag = () => {
 };
 const SAME = Symbol('same');
 async function renderMain({ force = false } = {}) {
-  // As in refresh, nothing is drawn before /api/info is in (Esc or a file pick while the page loads draws here).
+  // Nothing is drawn before /api/info is in (as in refresh).
   if (!state.info) { try { await infoLoaded; } catch { return; } }
   // A render is dropped once a newer one starts, or once another view is asked for (`t`, the intent's render ticket).
   const t = ticket('render'), it = intent;
@@ -1230,30 +1186,28 @@ async function renderMain({ force = false } = {}) {
   const restore = intent.restoreScroll; intent.restoreScroll = null;
   main.dataset.key = key();
   renderToolbar();
-  // A new view starts at the first page of sections; one that restores a scroll position (a layout switch, Back) keeps
-  // the pages that were open, so the position is still there.
+  // A view that restores a scroll position (a layout switch, Back) keeps the pages that were open.
   if (!keepScroll && restore == null) overviewLimit = OVERVIEW_PAGE;
   const shown = !force && keepScroll && restore == null && main._shown?.key === key() ? main._shown : null;
   // Wherever the render lands (a page updated in place, kept, or replaced), the intent it was for is shown.
   if (shown && !state.file && shown.sections && updateOverview(main, shown)) return markShown(it);
   let same = null; // the data the open file was drawn from, when only a refetch can tell whether it changed
   if (shown && state.file && !(state.view === 'preview' && shown.notes !== notesSig())) {
-    // A preview that shows images is fetched again and compared even when its own tag holds: an image can change
-    // without its document changing.
+    // A preview that shows images is refetched and compared anyway: an image can change on its own.
     if (shown.tag != null && shown.tag === fileTag() && !shown.images) { markShown(it); return keepNotes(shown); }
     same = shown.data;
   }
   // On a full render of the same overview (r), carry each section over from the old one.
   const prev = !state.file && keepScroll ? new Map([...main.querySelectorAll('.section')].map(s => [s.dataset.path, s])) : null;
-  // Their diffs move out of the page, which leaves it short, and Chromium then clamps its scroll position on the next
-  // read: read the position first. Nothing is awaited before the sections are carried over.
+  // Their diffs move out, which leaves the page short, and Chromium clamps the scroll position on its next read: read
+  // it first, before anything is awaited.
   const before = prev?.size ? main.scrollTop : null;
   const frag = document.createDocumentFragment();
   let result;
   try {
     if (!state.file) await renderOverview(frag, t, prev);
-    // Jump to the target (or the first change) unless this view is already on the page: a render that superseded the
-    // first one before it was drawn (the catch-up after load) must still do it.
+    // Jump to the target unless this view is already on the page: a render that superseded the first before it was
+    // drawn must still do it.
     else result = await renderFile(frag, t, main._shown?.key !== key() && restore == null, same);
   } catch (e) {
     frag.append(h('div', { class: 'placeholder' }, 'Error: ' + e.message));
@@ -1265,8 +1219,7 @@ async function renderMain({ force = false } = {}) {
   const scroll = main.scrollTop;
   main.textContent = '';
   main.append(frag);
-  // Swapping the content doesn't move the scroll position (no layout ran in between), so it is written only when it
-  // has to change: a write forces the new content to be laid out at once.
+  // Written only when it has to change: a write forces a layout at once.
   const want = keepScroll ? before ?? scroll : (restore ?? 0);
   if (want !== scroll) main.scrollTop = want;
   main._shown = { key: key(), tag: state.file ? fileTag() : null, data: frag._data, notes: notesSig(), images: !!frag._images,
@@ -1277,8 +1230,7 @@ async function renderMain({ force = false } = {}) {
 function keepNotes(shown) {
   if (shown.notes !== notesSig()) reapplyNotes();
 }
-// The bar above the main pane: what it shows on the left; notes, context and layout on the right. Context and layout
-// apply to diffs only.
+// The bar above the main pane: what it shows on the left; notes, context and layout on the right.
 function renderToolbar() {
   const label = $('#view-label');
   if (state.file) {
@@ -1292,29 +1244,27 @@ function renderToolbar() {
     label.textContent = `All changes · ${n} file${n === 1 ? '' : 's'}`;
     label.title = '';
   }
-  // Context and layout apply to text diffs: hidden for the file and preview views, a binary change's diff (its images,
-  // or "Binary file changed"), an untracked file too large to diff, and an overview without a text change (and so
-  // always in a plain folder, which has no diffs). Decided from the tree's entries, since no diff is in yet, on every
-  // render, a live update's included. The ⋯ menu's Context row follows the toolbar's class (style.css).
+  // Context and layout apply to text diffs only: hidden for the file and preview views, a binary or too-large change,
+  // and an overview without a text change. Decided from the tree's entries, since no diff is in yet. The ⋯ menu's
+  // Context row follows the toolbar's class (style.css).
   const changes = state.tree.changes, open = state.file ? changes[state.file] : null;
   $('#toolbar').classList.toggle('no-diff', state.file
     ? state.view !== 'diff' || (!!open && noTextDiff(state.file, open))
     : Object.entries(changes).every(([p, c]) => noTextDiff(p, c)));
 }
 
-// The view: what is shown (mode, range, file, lines, view and side). key() adds how diffs are drawn, which decides
-// whether a render of the same view keeps its scroll position and what is on the page.
+// The view: mode, range, file, lines, view and side. key() adds how diffs are drawn, which decides whether a render
+// keeps its scroll position.
 const viewKey = () => [state.mode, state.ref, state.base, state.head, state.file, state.line, state.endLine, state.view, state.fileSide].join('|');
 const key = () => [viewKey(), diffLayout(), state.context].join('|');
 
 const FILE_CHUNK = 500;
-// same: the data the file on the page was drawn from; when the refetched data equals it, this returns SAME and draws
-// nothing. Otherwise the data is left on frag._data for the next render to compare.
+// same: the data the file on the page was drawn from; if the refetch equals it this returns SAME and draws nothing.
+// Otherwise the data is left on frag._data.
 async function renderFile(frag, t, autoScroll, same = null) {
   const path = state.file;
   const change = state.tree.changes[path];
-  // A plain folder has no diffs, so its files have no Diff tab, and only markdown, SVG and mermaid files have a choice
-  // (File, or Preview, Image and Diagram: their second view, hasPreview).
+  // A plain folder has no diffs, so no Diff tab; only files with a second view (hasPreview) get tabs.
   const folder = state.mode === 'folder';
   const tabs = folder && !hasPreview(path) ? null : h('div', { class: 'seg' },
     folder ? null : h('button', { class: state.view === 'diff' ? 'on' : '', onclick: () => setView('diff'), disabled: !change, title: 'Diff (f)' }, 'Diff'),
@@ -1334,15 +1284,14 @@ async function renderFile(frag, t, autoScroll, same = null) {
   frag.append(body);
 
   if (state.view === 'diff' && change) {
-    // A cached diff (a layout switch, or a view of it seen before) is drawn without a request; it is only cached under
-    // the change's version tag, so it can't be stale.
+    // Cached under the change's version tag, so it can't be stale.
     const key = diffKey(path, change);
     let parsed = cachedDiff(key);
     if (!parsed) {
       const res = await api('/api/diff', { path, old: change.oldPath || '', status: change.status, context: state.context });
       parsed = cacheDiff(key, diffOf(res)); // under the new tag even when nothing changed, so a layout switch still needn't fetch
     }
-    // A binary change's diff text says only that it changed: its images, with their versions, are what is drawn.
+    // A binary change's diff says only that it changed: its images are what is drawn.
     const imgs = parsed.binary ? await changeImages(path, change) : null;
     if (!t.fresh()) return;
     frag._data = JSON.stringify(['diff', change.status, change.oldPath, parsed.text, imgs]);
@@ -1351,7 +1300,6 @@ async function renderFile(frag, t, autoScroll, same = null) {
     if (!t.fresh() || !state.line) return;
     const rows = markTarget(body, state.fileSide);
     if (rows.length) { if (autoScroll) scrollToRows(rows); return; }
-    // The target isn't in any hunk: show it in the whole file instead.
     toast(`Line ${state.line} isn't in the diff; showing the whole file`);
     state.view = 'file';
     writeHash();
@@ -1390,12 +1338,10 @@ async function renderFile(frag, t, autoScroll, same = null) {
   if (state.view === 'preview') {
     const file = await fileReq;
     if (!t.fresh()) return;
-    // The document's images are looked up before it is drawn, so their places are kept from the start (a scroll
-    // position restored on Back lands where it was), and what they are is part of what is compared, so a live update
-    // that changed only an image draws it again.
+    // Images are looked up before the document is drawn, so their places are kept from the start (a scroll position
+    // restored on Back), and they are compared, so a live update that changed only an image draws it again.
     const doc = file.content != null ? renderMarkdown(file.content, path, { side: at.side, range: rangeParams() }) : null;
-    // Its diagrams too, unless they take long (drawDiagrams): a null is "not all in yet", so the next live update draws it
-    // again with them.
+    // Its diagrams too, unless they take long: a null makes the next live update draw it again.
     const [images, diagrams] = await Promise.all([doc?._images, doc?._diagrams]);
     if (!t.fresh()) return;
     frag._data = JSON.stringify(['preview', change?.status, file, images, diagrams]);
@@ -1430,9 +1376,8 @@ async function renderFile(frag, t, autoScroll, same = null) {
   let content = file.content;
   if (content.endsWith('\n')) content = content.slice(0, -1);
   const lines = highlightLines(content, langFor(path));
-  // A big file is split into tables of FILE_CHUNK lines that the browser skips laying out and
-  // painting while offscreen (content-visibility, which doesn't apply to a tbody), and built with
-  // pauses so the page stays responsive and a newer render can cancel it. Every row is in the DOM.
+  // A big file is split into tables of FILE_CHUNK lines that the browser skips laying out offscreen (content-visibility
+  // doesn't apply to a tbody), built with pauses so the page stays responsive and a newer render can cancel it.
   const big = lines.length > 2000;
   for (let start = 0; start < lines.length; start += FILE_CHUNK) {
     if (big && start && start % (FILE_CHUNK * 4) === 0) {
@@ -1470,11 +1415,10 @@ async function renderFile(frag, t, autoScroll, same = null) {
   });
 }
 
-// A file over 2 MB, in the file view and, for an untracked text file, which the server doesn't diff, in its diff.
+// A file over 2 MB, and an untracked text file's diff, which the server doesn't make.
 const tooLargeText = (size) => `File too large to display (${size} bytes)`;
 // Append what is shown in place of the text, and return true, when /api/file sent none: an image, or a placeholder.
-// `at`: the path and side the file was asked for, with the range in state (the caller has checked its ticket, so it
-// is still the view's).
+// `at`: the path and side asked for.
 function fileProblem(body, file, at) {
   if (file.image && file.content == null) { // an SVG is text too, which this view shows
     body.append(imageView(sideImage(rangeParams(), at.path, at.side, file)));
@@ -1488,11 +1432,9 @@ function fileProblem(body, file, at) {
 }
 
 // ---------------------------------------------------------------- images
-// The server tells an image by its bytes (image.rs: PNG, JPEG, GIF, WebP or ICO), and /api/file describes it: its type,
-// its size in pixels, and either the version of its bytes (`v`) or why it isn't shown (`refused`). /api/image serves
-// it. Its address carries the version, so a changed image is fetched again and an unchanged one comes from the
-// browser's cache, and the range it was asked with, so it is always the image of the view that asked. A binary change
-// shows its two sides' images (changeImages, imageDiff); the file view shows one.
+// The server tells an image by its bytes (image.rs); /api/file gives its type, size in pixels, and the version of its
+// bytes (`v`) or why it isn't shown (`refused`). /api/image serves it at an address that carries the version, so a
+// changed image is fetched again, and the range it was asked with.
 const IMAGE_PATH = /\.(png|jpe?g|gif|webp|ico)$/i; // for the overview's height estimates only: the bytes decide
 const OVERVIEW_IMAGE_PX = 360; // the most an image is drawn tall in the overview
 const fmtBytes = (n) => n < 1024 ? `${n} bytes` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`;
@@ -1520,23 +1462,18 @@ function imageRefusal({ info, size }) {
   return `Image not shown: its size can't be read (${fmtBytes(size)})`;
 }
 
-// The server's size for an image is its best guess of the size the browser draws it at (image.rs: turned as its EXIF
-// orientation says, and for a JPEG scaled by its EXIF resolution, as Chromium does), which keeps its place while it
-// loads. Browsers don't all agree (Firefox scales a PNG by its EXIF resolution too), so once it has loaded, the size
-// the browser gives it is the one it is drawn at: a load handler for an <img> of `info` that calls fix(img, width,
-// height) when that size isn't the server's, or null when there is nothing to compare. An SVG is left as the server
-// sizes it: one with only a viewBox has no size of its own, yet browsers report a default one (300 × 150, or a square
-// of 150 or 300) as its natural size, and one with a width or height, in whatever unit, is sized as browsers size it
-// (image.rs, svg_size), or not at all where the server can't tell, and then drawn at the browser's.
+// The server's size is its best guess of the browser's, which keeps the image's place while it loads. Browsers don't
+// all agree (Firefox scales a PNG by its EXIF resolution), so once loaded the browser's size wins: a load handler
+// calling fix(img, width, height) when it differs, or null. An SVG keeps the server's size, since browsers report a
+// default (300 × 150, or a square) for one with only a viewBox.
 const naturalSize = (info, fix) => info.width && info.type !== 'image/svg+xml' ? (e) => {
   const img = e.currentTarget, w = img.naturalWidth, ht = img.naturalHeight;
   if (w && ht && (w !== info.width || ht !== info.height)) fix(img, w, ht);
 } : null;
 
-// One image under a caption: which side it is (label), its type and its size in pixels and bytes. Its width and height
-// come from /api/file, so its place is kept while it loads, and once it has loaded they and the caption are the size
-// the browser gives it, if that is another (naturalSize). CSS scales it down to fit the width, never up, and in the
-// overview (capped) it is also at most OVERVIEW_IMAGE_PX tall. A checkerboard behind it shows where it is transparent.
+// One image under a caption (side, type, size). Its width and height keep its place while it loads, then follow the
+// browser's (naturalSize). Scaled down to fit, never up, and in the overview (capped) to at most OVERVIEW_IMAGE_PX
+// tall.
 function imageView(img, label = null, capped = false) {
   const { info } = img;
   const type = { 'image/x-icon': 'ICO', 'image/svg+xml': 'SVG' }[info.type] ?? info.type.slice('image/'.length).toUpperCase();
@@ -1564,10 +1501,8 @@ function imageView(img, label = null, capped = false) {
   return h('figure', { class: 'image' }, caption, shown);
 }
 
-// The images of a binary change: { sides, old, new }, where sides lists the sides the change has ('old' unless it adds
-// the file, 'new' unless it deletes it) and old and new are sideImages (null for a side that isn't an image), or null
-// when neither side is one. They are kept by the change, whose version tag moves whenever either side could, so drawing
-// it again (a layout switch, the overview after the file) asks for nothing. `range`: the view's, see api.
+// A binary change's images: { sides, old, new } (sideImages, null for a side that isn't an image), or null when neither
+// side is one. Kept by the change's version tag, which moves whenever either side could.
 const imageCache = new Map();
 const imagesKey = (path, change, range) => JSON.stringify([range, path, change.oldPath || '', change.status, change.v || '']);
 async function changeImages(path, change, range = rangeParams()) {
@@ -1585,8 +1520,7 @@ async function changeImages(path, change, range = rangeParams()) {
   return imgs;
 }
 
-// A binary change's images: Before and After side by side (one above the other where both don't fit), or the one side
-// an added or deleted file has. A side that isn't an image says so.
+// Before and After side by side (stacked where both don't fit), or the one side an added or deleted file has.
 function imageDiff(imgs, capped) {
   const pair = imgs.sides.length === 2;
   return h('div', { class: 'image-diff' }, imgs.sides.map(side => {
@@ -1597,21 +1531,18 @@ function imageDiff(imgs, capped) {
 }
 
 // ---------------------------------------------------------------- markdown preview
-// The source is untrusted (any repo's README) and this page can call the write endpoints, so marked's
-// output always goes through DOMPurify before it reaches the page. Nothing the document names loads by itself:
-// marked turns images into a text placeholder, DOMPurify drops the tags that fetch (<img>, media) and the
-// attributes that would (background on tables, src on <input type=image>, srcset, poster), and <input>
-// survives only as a task-list checkbox. The only things a preview loads are the repo's own images, which this code
-// puts in place of their placeholders after all that, with addresses it builds itself (see the preview's images,
-// below). Nor does a preview style anything: style attributes and <style>, <link>,
-// <meta> and <base> are cut before DOMPurify parses, forbidden to DOMPurify, and swept out after it, any one of which
-// is enough. Behind those, the CSP blocks inline styles (and other origins, though not this server's own URLs), and
-// the preview is drawn in its own shadow root and contained frame (mdFrame).
+// The source is untrusted (any repo's README) and this page can call the write endpoints, so marked's output always
+// goes through DOMPurify. Nothing the document names loads by itself: marked turns images into text placeholders,
+// DOMPurify drops the tags and attributes that fetch, and <input> survives only as a task-list checkbox. The only
+// things a preview loads are the repo's own images, put in place afterwards with addresses this code builds. Nor does a
+// preview style anything: style attributes and <style>, <link>, <meta> and <base> are cut before DOMPurify, forbidden
+// to it, and swept out after it, any one of which is enough. Behind those, the CSP blocks inline styles, and the
+// preview is drawn in its own shadow root and contained frame (mdFrame).
 const isMarkdown = (path) => /\.(md|markdown)$/i.test(path || '');
 const isSvg = (path) => /\.svg$/i.test(path || '');
 const isMermaid = (path) => /\.(mmd|mermaid)$/i.test(path || '');
-// The files with a second view besides File (and Diff): markdown's Preview, an SVG's Image and a mermaid file's Diagram
-// (isMermaid, with the diagrams below). All are view=preview.
+// The files with a second view besides File (and Diff), all view=preview: markdown's Preview, an SVG's Image and a
+// mermaid file's Diagram.
 const hasPreview = (path) => isMarkdown(path) || isSvg(path) || isMermaid(path);
 const previewTab = (path) => isSvg(path) ? ['Image', 'The drawing (f)'] : isMermaid(path) ? ['Diagram', 'The diagram (f)']
   : ['Preview', 'Rendered markdown (f)'];
@@ -1620,25 +1551,20 @@ const MD_FORBID_ATTR = ['style', 'id', 'name', 'target', 'background', 'src', 's
   'popover', 'popovertarget', 'popovertargetaction']; // a popover is drawn in the top layer, outside the preview's frame
 let mdRenderer = null;
 
-// Chromium reports a CSP violation for some markup it parses even into DOMPurify's inert document (every on* or style
-// attribute, <style> and <base href>), so marked's raw HTML (block and inline) loses these before DOMPurify sees it:
-// on* and style attributes come off every tag, and <link>, <meta> and <base> tags go. A <style> becomes a <noembed>:
-// the parser ends both at the same place (the content of each is raw text, so it can't hide markup), but a noembed
-// applies nothing, and DOMPurify drops it with its content as it would a style. Cutting from <style> to </style>
-// instead would get that wrong where the two aren't one tag apart, as when marked hands over an inline <style> on its
-// own. Tags are found the way the browser finds them: quoted values are skipped over, so a '>' or ' on' inside one
-// changes nothing, and an attribute right after one (title="x"onclick=…, which the browser reads as two attributes) is
-// cut too. This keeps the console clean, and DOMPurify and the sweep after it remove anything it misses.
+// Chromium reports a CSP violation for on* and style attributes, <style> and <base href> even in DOMPurify's inert
+// document, so marked's raw HTML loses them first. A <style> becomes a <noembed>, which the parser ends at the same
+// place (both are raw text) but which applies nothing and which DOMPurify drops with its content; cutting <style> to
+// </style> would fail when marked hands over an inline <style> alone. Tags are read as the browser reads them: quoted
+// values are skipped, and title="x"onclick=… is two attributes. DOMPurify and the sweep after it catch anything missed.
 const RAW_ATTRS = String.raw`(?:"[^"]*"|'[^']*'|[^"'>])*`; // the rest of a tag, quoted values whole
 const RAW_HTML = new RegExp(String.raw`<(\/?)style(?=[\s/>])${RAW_ATTRS}>|(<\/?(?:link|meta|base)(?=[\s/>])${RAW_ATTRS}>)|<[a-z]${RAW_ATTRS}>`, 'gi');
 const RAW_ATTR = /("[^"]*"|'[^']*')|(?:[\s/]|(?<=["']))(?:on[\w-]+|style(?![\w-]))(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?/gi;
 const stripRawHtml = (html) => html.replace(RAW_HTML, (tag, close, drop) =>
   close != null ? `<${close}noembed>` : drop ? '' : tag.replace(RAW_ATTR, (m, quoted) => quoted ?? ' '));
 
-// DOMPurify hooks are global; this is the only sanitize call on the page. Inputs other than checkboxes
-// go before their attributes are even looked at. A raw <img> or <picture>, which DOMPurify then drops, leaves a
-// placeholder in its place and what it names in mdImageSink (see the preview's images); a <picture>'s own children
-// go with it, so DOMPurify doesn't keep them as loose <source>s and <img>s.
+// DOMPurify hooks are global; this is the only sanitize call on the page. Inputs other than checkboxes go before their
+// attributes are looked at. A raw <img> or <picture> leaves a placeholder and what it names in mdImageSink; a
+// <picture>'s children go with it, so DOMPurify doesn't keep loose <source>s and <img>s.
 function mdHooks() {
   DOMPurify.addHook('uponSanitizeElement', (node, data) => {
     if (data.tagName === 'input' && (node.getAttribute('type') || '').toLowerCase() !== 'checkbox') node.parentNode?.removeChild(node);
@@ -1657,8 +1583,8 @@ function mdHooks() {
   });
 }
 
-// marked and DOMPurify are loaded the first time a preview needs them, not with the page (scripts from this server,
-// which the CSP allows), and so are the preview's styles (mdSheets). A failed load is retried by the next preview.
+// marked, DOMPurify and the preview's styles load with the first preview (scripts from this server, which the CSP
+// allows). A failed load is retried by the next preview.
 let mdLibs = null;
 const mdReady = () => !!(window.marked && window.DOMPurify && mdSheets);
 function loadMarkdownLibs() {
@@ -1672,11 +1598,9 @@ function loadMarkdownLibs() {
   })), loadMarkdownSheets()]).catch(e => { mdLibs = null; throw e; });
 }
 
-// The preview's styles, which its shadow root (mdFrame) doesn't get from the page: the two highlight themes and
-// markdown.css, in the page's order, built once as constructed sheets that every preview adopts. They apply the moment
-// a preview is drawn. A <link> in each shadow root applies only once loaded, which in Chromium is a frame later even
-// from its cache, so a scroll position set at once (Back to a preview near its end) was cut short by the unstyled
-// document's height. The themes' media follow the page's: syncPreviewThemes.
+// The preview's styles, which its shadow root doesn't get from the page, as constructed sheets every preview adopts.
+// They apply the moment a preview is drawn; a <link> in a shadow root applies a frame later in Chromium, cutting short
+// a scroll position restored on Back. The themes' media follow the page's (syncPreviewThemes).
 let mdSheets = null;
 async function loadMarkdownSheets() {
   if (mdSheets) return;
@@ -1696,12 +1620,10 @@ function syncPreviewThemes() {
   syncPreviewImages();
 }
 
-// The rendered document, or (the first time) a placeholder that it replaces once the libraries are in. Nothing is
-// shown from the source until it has been sanitized.
+// The document, or a placeholder until the libraries are in. Nothing from the source is shown before it is sanitized.
 const MD_UNAVAILABLE = 'Markdown preview is unavailable (its scripts or styles failed to load)';
-// `at`: the side the document was read from and the range it was asked with, which its images are asked with too.
-// The rendered document carries the loading of its images (`_images`, see previewImages); a placeholder for one still
-// to come (the libraries load first) loads them once it is replaced.
+// `at`: the side and range the document was read with, which its images are asked with too (`_images`, see
+// previewImages).
 function renderMarkdown(text, path, at) {
   if (mdReady()) return withImages(renderMarkdownNow(text, path), at);
   const box = h('div', { class: 'placeholder' }, 'Loading preview…');
@@ -1726,7 +1648,7 @@ function renderMarkdownNow(text, path) {
     mdRenderer.html = (html) => stripRawHtml(html);
     mdHooks();
   }
-  // The images the document names, collected as marked and DOMPurify meet them (mdImageToken).
+  // The images the document names, collected as marked and DOMPurify meet them.
   mdImageSink = { nonce: Math.random().toString(36).slice(2), images: [] };
   const sink = mdImageSink;
   const root = h('div', { class: 'markdown' });
@@ -1772,11 +1694,10 @@ function renderMarkdownNow(text, path) {
   return frame;
 }
 
-// The preview is drawn in a shadow root, so that styling that got past everything above would stay inside it: rules in
-// a shadow root match only its own elements, and the document's ids don't share revue's. It adopts mdSheets; colors,
-// fonts and color-scheme inherit from the page. The host sits in a frame with layout and paint containment
-// (style.css), so even a host made position:fixed stays inside the frame's box. The frame can't be the host, since a
-// :host rule can override any property of the host, containment included.
+// A shadow root keeps styling that got past everything above inside it: its rules match only its own elements, and its
+// ids don't share revue's. Colors, fonts and color-scheme inherit. The host sits in a frame with layout and paint
+// containment (style.css), so even a position:fixed host stays in its box; the frame can't be the host, since a :host
+// rule can override any property of the host.
 function mdFrame(root) {
   const host = h('div', { class: 'md-host' });
   const shadow = host.attachShadow({ mode: 'open' });
@@ -1787,8 +1708,8 @@ function mdFrame(root) {
 
 const mdSlug = (s) => s.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-');
 
-// Links never navigate this page: #anchors scroll the preview, relative links open the file in revue,
-// http(s) links open a new tab, and anything else (mailto:, other schemes) stays as plain text.
+// Links never navigate this page: #anchors scroll the preview, relative links open the file, http(s) opens a new tab,
+// and other schemes stay plain text.
 function mdLink(a, path, root) {
   const raw = a.getAttribute('href');
   a.removeAttribute('href');
@@ -1826,8 +1747,8 @@ function mdLink(a, path, root) {
   });
 }
 
-// The repo path a relative reference in the document at `path` names (its query and fragment already cut off): from
-// the repo's root when it starts with /, else from the document's folder.
+// The repo path a relative reference in the document at `path` names: from the root when it starts with /, else from
+// the document's folder.
 function mdPath(rel, path) {
   let target; try { target = decodeURIComponent(rel); } catch { target = rel; }
   const parts = target.startsWith('/') ? [] : path.split('/').slice(0, -1);
@@ -1839,15 +1760,12 @@ function mdPath(rel, path) {
 }
 
 // ---------------------------------------------------------------- the preview's images
-// marked's images and DOMPurify's raw <img>s and <picture>s become placeholders (`[image: alt]`) carrying a token, and
-// what each names (its sources: a <picture>'s <source>s, then its <img>, each with its media) is kept here, out of the
-// document, under that token (mdImageSink, for the one synchronous render that is collecting). The token holds a
-// nonce of that render, so the document can't make a placeholder of its own name an image. Once the document is
-// sanitized, each placeholder is matched to what it names (mdImageRefs), and previewImages asks /api/file about every
-// file of the repo they name and puts each image in place of its placeholder (placeImage), with an address built here
-// (sideImage). What the document says is only ever read as a path to look up in the view: a remote image (http, https)
-// is never loaded, and its placeholder links to it instead; a file that isn't in the view, or isn't an image, keeps its
-// placeholder, with a title that says why.
+// Images in markdown become placeholders carrying a token, and what each names is kept out of the document under that
+// token (mdImageSink, for the one synchronous render collecting). The token holds a nonce of that render, so the
+// document can't make a placeholder of its own into an image. Once sanitized, placeholders are matched (mdImageRefs),
+// and previewImages asks /api/file about each repo file named and puts it in place (placeImage) with an address built
+// here. A remote image is never loaded, only linked; a file that isn't in the view or isn't an image keeps its
+// placeholder, with a title saying why.
 let mdImageSink = null;
 const MD_MAX_IMAGES = 100; // files looked up per preview; the rest keep their placeholders
 function mdImageToken(image) {
@@ -1860,9 +1778,8 @@ function mdWidth(w) {
   return m ? m[1] + (m[2] || 'px') : null;
 }
 
-// What an image's address names: a file of the repo ({ path }), a remote image ({ remote }), or nothing (another
-// scheme, data:, a protocol-relative address). GitHub's #gh-dark-mode-only and #gh-light-mode-only show it in only
-// that theme (`only`).
+// What an image's address names: a repo file ({ path }), a remote image ({ remote }), or nothing. #gh-dark-mode-only
+// and #gh-light-mode-only show it in that theme only (`only`).
 function mdImageTarget(raw, path) {
   const only = /#gh-(dark|light)-mode-only$/.exec(raw || '')?.[1] ?? null;
   if (!raw) return { only };
@@ -1872,8 +1789,7 @@ function mdImageTarget(raw, path) {
   return rel ? { path: mdPath(rel, path), only } : { only };
 }
 
-// Each placeholder the render made, with what it names; one the document made itself (no token of this render) is
-// left as the text it is.
+// Each placeholder this render made, with what it names; one the document made itself (no token) stays text.
 function mdImageRefs(root, sink, path) {
   const refs = [];
   for (const span of root.querySelectorAll('[data-md-img]')) {
@@ -1888,15 +1804,14 @@ function mdImageRefs(root, sink, path) {
   return refs;
 }
 
-// The color scheme the page is drawn in: the theme picked in the header, or the OS's. The OS's query is kept, so that it
-// isn't collected with the listener syncPreviewImages puts on it.
+// The header's theme, or the OS's. The query is kept so its listener isn't collected with it.
 const osDark = matchMedia('(prefers-color-scheme: dark)');
 const pageDark = () => {
   const t = document.documentElement.dataset.theme;
   return t ? t === 'dark' : osDark.matches;
 };
-// Whether a <source>'s media fits the page: a prefers-color-scheme query is answered by the page's theme rather than
-// the OS's, any other by the browser.
+// Whether a <source>'s media fits the page: prefers-color-scheme is answered by the page's theme, anything else by the
+// browser.
 function mdMedia(media) {
   if (!media) return true;
   const scheme = /^\s*\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)\s*$/i.exec(media);
@@ -1904,9 +1819,9 @@ function mdMedia(media) {
   try { return matchMedia(media).matches; } catch { return false; }
 }
 
-// Looks up the images the document `doc` names (doc._imageRefs) on the side it was read from, with the range it was
-// asked with (`at`), and puts them in place. Resolves to what was found, for renderFile to compare: [path, version or
-// why it is refused or null] for each file looked up, why in full, since a malformed SVG's error moves as it is edited.
+// Looks up the images doc names on the side and range it was read with, and puts them in place. Resolves to [path,
+// version or why refused, or null] per file, for renderFile to compare; why in full, since a malformed SVG's error
+// moves as it is edited.
 async function previewImages(doc, at) {
   const refs = doc._imageRefs || [];
   const files = new Map();
@@ -1925,12 +1840,10 @@ async function previewImages(doc, at) {
   return [...found].map(([p, img]) => [p, img ? img.info.v ?? imageRefusal(img) : null]);
 }
 
-// One image of the preview, in place of its placeholder: the source that fits the page's theme (the first whose media
-// fits, else the <img>'s), as an image when it is one of the repo's, a link when it is remote (unless it is in a link
-// already), or the placeholder, saying why. An image the browser can't load or decode (a request that failed, bytes
-// it can't read, an SVG it won't draw) is the placeholder too, once it has failed. One that depends on the theme is
-// drawn again when the theme changes (`data-md-themed`, syncPreviewImages), also once it has failed; one for the other
-// theme only (#gh-*-mode-only) is hidden.
+// One image in place of its placeholder: the source that fits the page's theme, as an image when it is the repo's, a
+// link when it is remote (unless already in a link), or the placeholder saying why, which is also what an image the
+// browser fails to load becomes. One that depends on the theme is drawn again when it changes (`data-md-themed`); one
+// for the other theme only is hidden.
 function placeImage(ref, found) {
   const themed = ref.sources.length > 1 || ref.sources.some(s => s.target.only);
   let el = ref.span;
@@ -1948,9 +1861,8 @@ function placeImage(ref, found) {
     const img = path != null ? found.get(path) : null;
     let next;
     if (img?.src) {
-      // Its width and height are /api/file's, and once it has loaded the browser's if they are others (naturalSize):
-      // a width the document gave stays, and they give its proportions. Failed, it gives way to the placeholder,
-      // unless a theme change has drawn another source in its place meanwhile.
+      // /api/file's size, then the browser's if it differs (naturalSize); a width the document gave stays. Failed, it
+      // gives way to the placeholder, unless a theme change has replaced it meanwhile.
       const shown = next = h('img', { src: img.src, alt: ref.alt, title: ref.title || null, width: img.info.width,
         height: img.info.height, decoding: 'async', style: ref.width ? `width: ${ref.width}` : null,
         onerror: () => {
@@ -1969,8 +1881,8 @@ function placeImage(ref, found) {
   };
   draw();
 }
-// The theme changed (the header's menu, or the OS's while the page follows it): previews pick their images again, and
-// draw their diagrams again (a .mmd file's is outside any preview's shadow root).
+// The theme changed: previews pick their images and draw their diagrams again (a .mmd file's is outside any shadow
+// root).
 function syncPreviewImages() {
   for (const el of document.querySelectorAll('#main [data-md-themed]')) el._redraw?.();
   for (const host of document.querySelectorAll('.md-host')) {
@@ -1988,19 +1900,14 @@ function previewNotes(path) {
 }
 
 // ---------------------------------------------------------------- diagrams
-// Mermaid diagrams: a markdown preview's ```mermaid blocks, and a .mmd or .mermaid file's Diagram view (view=preview).
-// mermaid draws them in a frame of its own (public/mermaid/frame.js says why): a sandbox with an opaque origin, which
-// can reach neither this page nor the API, made the first time a diagram is drawn and kept for the page's life. It
-// answers with the drawing as SVG text, which is shown as an <img> of a data: URL: as for every SVG revue shows,
-// nothing in it runs and it loads nothing, and opened on its own it is a document with an opaque origin too (a blob:
-// URL would be this page's origin). Its width and height come with it, so its place is kept from the first paint, and
-// it is drawn again in the other color scheme when the page's theme changes (`data-md-themed`, syncPreviewImages). One
-// that can't be drawn (a syntax error, a diagram type the bundled build leaves out, a renderer that failed or took too
-// long) shows its source, with why.
+// Mermaid diagrams: a preview's ```mermaid blocks, and a .mmd or .mermaid file's Diagram view. mermaid runs in a
+// sandboxed frame with an opaque origin (public/mermaid/frame.js says why), which can reach neither this page nor the
+// API. Its SVG is shown as an <img> of a data: URL: nothing in it runs or loads, and opened on its own it has an opaque
+// origin too (a blob: URL would be this page's). One that can't be drawn shows its source, with why.
 const MD_MAX_DIAGRAMS = 50; // drawn per preview; the rest stay code
 const DIAGRAM_TIMEOUT = 10000; // for the renderer to load, and for each answer
 const DIAGRAM_WAIT = 2000; // the most a preview waits for its diagrams before it is drawn without them
-const DIAGRAM_CACHE = 200; // drawings kept, by source and color scheme: a live update or theme switch draws them again
+const DIAGRAM_CACHE = 200; // drawings kept, by source and color scheme
 const DIAGRAM_ALT = 'Mermaid diagram';
 
 let diagramFrame = null; // { el, ready, pending: Map(id → { resolve, reject }) }
@@ -2020,8 +1927,7 @@ function diagramRenderer() {
   document.body.append(el);
   return frame;
 }
-// A renderer that didn't load or stopped answering is removed, and what it still owed fails; the next diagram makes a
-// new one.
+// A renderer that didn't load or stopped answering is removed and what it owed fails; the next diagram makes a new one.
 function dropRenderer(frame, err) {
   if (diagramFrame === frame) diagramFrame = null;
   frame.el.remove();
@@ -2052,9 +1958,8 @@ async function askRenderer(source, dark) {
   });
 }
 
-// One diagram drawn in a color scheme: { src, width, height, alt }, or { error } with why it wasn't drawn. A syntax
-// error is kept like a drawing, since the same source fails the same way; a renderer that failed isn't, so the next
-// render tries again.
+// One diagram drawn in a color scheme: { src, width, height, alt }, or { error }. A syntax error is kept like a
+// drawing; a failed renderer isn't, so the next render tries again.
 function drawDiagram(source, dark) {
   const k = `${dark ? 1 : 0}\n${source}`;
   let p = diagramCache.get(k);
@@ -2105,9 +2010,8 @@ function mdDiagrams(root) {
   return boxes;
 }
 
-// Draws each box's diagram in the page's color scheme. Resolves to what was drawn, for renderFile to compare (each
-// one's size, or why it wasn't drawn), once they all are or DIAGRAM_WAIT has passed: then to null, and they are put in
-// place as they come.
+// Draws each box's diagram in the page's scheme. Resolves to what was drawn, for renderFile to compare, or to null once
+// DIAGRAM_WAIT has passed, and they go in place as they come.
 function drawDiagrams(boxes) {
   if (!boxes.length) return Promise.resolve([]);
   const all = Promise.all(boxes.map(drawBox));
@@ -2128,10 +2032,9 @@ async function drawBox(box) {
   return [d.width, d.height];
 }
 
-// `prev` maps paths to the sections of the overview being replaced (a forced render). A section that is still there
-// keeps its open/closed state and shows its old diff until the new one loads. An open one also starts at the old one's
-// height rather than an estimate: the browser lays out a new section at its --est until it is drawn (see .section in
-// style.css), and scroll anchoring would carry any difference above the window into the scroll position.
+// `prev` maps paths to the sections being replaced (a forced render). A section still there keeps its open state and
+// old diff until the new one loads, and starts at the old one's height: a new section is laid out at its --est
+// (style.css), and scroll anchoring would carry any difference into the scroll position.
 async function renderOverview(frag, t, prev = null) {
   if (state.mode === 'folder') return frag.append(await folderEmptyState());
   const paths = orderedChangedFiles();
@@ -2151,21 +2054,20 @@ async function renderOverview(frag, t, prev = null) {
   frag.append(...moreFiles(paths));
 }
 
-// The button that adds the next page of sections, when there are more files.
 function moreFiles(paths) {
   const rest = paths.length - overviewLimit;
   return rest > 0 ? [h('button', { class: 'more-files', onclick: () => { overviewLimit += OVERVIEW_PAGE; renderMain(); } },
     `Show ${Math.min(rest, OVERVIEW_PAGE)} more of ${rest} remaining file${rest > 1 ? 's' : ''}`)] : [];
 }
 
-// One file's section of the overview. Big diffs (bigChange) start collapsed (and unloaded) so the page stays fast.
+// One file's section of the overview. Big diffs start collapsed and unloaded.
 function makeSection(p, change, closed = bigChange(p, change)) {
   const body = h('div', { class: 'diff-body' }, skeleton(p, change));
   const sec = h('div', { class: 'section', 'data-path': p });
   const toggle = h('button', { class: 'collapse', onclick: () => {
     const closed = sec.classList.toggle('closed');
     toggle.textContent = closed ? '▸' : '▾';
-    // Collapsed sections aren't loaded when they scroll into view, so load on opening (see setSectionChange).
+    // Collapsed sections aren't loaded by the observer, so load on opening.
     if (!closed && sec._load && sec._it === intent) {
       const f = sec._load; sec._load = null; observer?.unobserve(sec); f();
     }
@@ -2177,12 +2079,10 @@ function makeSection(p, change, closed = bigChange(p, change)) {
   return sec;
 }
 
-// What a section's diff is fetched for. A section whose change gets a new tag (or status, old path or counts) loads
-// again; `_gen` drops a response for an older one. `_it` is the view (intent) it was drawn for: its diff is fetched
-// with the range in state, which is another view's once another one is asked for, so it isn't loaded then (the
-// observer, opening it and loadPrefetched check), and keeps its `_load` for a render of the same view to take it over
-// (updateOverview).
-// `_range` is that view's range, which a binary change's images are asked with after its diff is in (drawSectionDiff).
+// A change with a new tag (or status, old path or counts) loads again, and `_gen` drops a response for an older one.
+// `_it` is the intent it was drawn for: its diff is fetched with the range in state, so once another view is asked for
+// it isn't loaded (the observer, opening it and loadPrefetched check) and keeps its `_load` for a render of the same
+// view (updateOverview). `_range` is that view's range, for a binary change's images.
 const changeTag = (c) => `${c.status}|${c.oldPath || ''}|${c.v}|${c.add}|${c.del}`;
 function setSectionChange(sec, change) {
   const gen = sec._gen = (sec._gen || 0) + 1;
@@ -2193,8 +2093,7 @@ function setSectionChange(sec, change) {
     .then(parsed => { if (sec._gen === gen) drawSectionDiff(sec, parsed); })
     .catch(e => { if (sec._gen === gen) sec._body.textContent = 'Error: ' + e.message; });
 }
-// A section's diff. A binary change shows its placeholder until /api/file has said which sides are images, unless
-// they are known already.
+// A binary change shows its placeholder until /api/file has said which sides are images, unless already known.
 function drawSectionDiff(sec, parsed) {
   const gen = sec._gen, path = sec.dataset.path, change = sec._change;
   const known = parsed.binary ? imageCache.get(imagesKey(path, change, sec._range)) : null;
@@ -2205,10 +2104,9 @@ function drawSectionDiff(sec, parsed) {
     e => { if (sec._gen === gen) sec._body.textContent = 'Error: ' + e.message; });
 }
 
-// A live update of the overview on the page. Sections are matched by path: one that is still there stays, with its
-// diff, open/closed state and place; one whose change differs keeps showing its old diff until the new one loads
-// (when it is near the viewport, or opened); new ones are inserted in order and gone ones removed. Nothing else is
-// rebuilt, so the page isn't laid out again. Returns false when a full render is needed (nothing to list).
+// A live update of the overview. Sections are matched by path and kept with their diff, open state and place; a changed
+// one shows its old diff until the new one loads; new ones are inserted in order and gone ones removed. Returns false
+// when a full render is needed.
 function updateOverview(main, shown) {
   const paths = orderedChangedFiles();
   const oldHead = main.querySelector(':scope > .overview-head');
@@ -2233,7 +2131,7 @@ function updateOverview(main, shown) {
       observer?.unobserve(sec); observer?.observe(sec); // observe again: a section already loaded was unobserved
     } else {
       sec._change = change;
-      // Drawn for a view replaced since by this one (the same view asked for again): it loads for this one now.
+      // Drawn for a replaced intent of the same view: it loads for this one now.
       if (sec._it !== intent) {
         sec._it = intent;
         if (sec._load) { observer?.unobserve(sec); observer?.observe(sec); }
@@ -2248,11 +2146,11 @@ function updateOverview(main, shown) {
   return true;
 }
 
-// The checked-out branch, as a sentence or title names it. /api/info names a detached HEAD by its short sha, which
-// would read as a branch's name there ("No uncommitted changes on 1a2b3c4"), so it is called what it is.
+// /api/info names a detached HEAD by its short sha, which would read as a branch's name ("No uncommitted changes on
+// 1a2b3c4").
 const checkedOutName = () => state.info?.detached ? `detached HEAD ${state.info.branch}` : state.info?.branch;
 
-// The top of the overview: the commit (subject, meta, body), the branch comparison, or the uncommitted changes.
+// The top of the overview: the commit, the branch comparison, or the uncommitted changes.
 function overviewHead(paths) {
   const head = h('div', { class: 'overview-head' });
   const files = `${paths.length} file${paths.length > 1 ? 's' : ''}`;
@@ -2303,12 +2201,10 @@ function commitDate(t) {
   return d.toLocaleString(undefined, opts);
 }
 
-// About how tall a change's diff will be, in px, before it has loaded: the skeleton's height, and with its header an
-// overview section's size while the browser skips laying it out (content-visibility). The closer it is, the less the
-// page jumps as diffs arrive. A split row holds a removed and an added line, so a file takes about as many rows as its
-// larger side; unified takes both. The hunks aren't known yet: about √n / 2 of them for n changed lines (fitted to
-// this repo's history), each with a header and its context lines. Notes add their boxes; wrapped lines aren't counted.
-// A binary file that looks like an image by its name is about as tall as the overview draws one, with its caption.
+// About how tall a change's diff will be before it loads: the skeleton's height, and an overview section's size while
+// content-visibility skips it. Split takes about the larger side's rows, unified both, plus about √n / 2 hunks for n
+// changed lines, each with a header and context, plus notes. A binary file named like an image is about as tall as the
+// overview draws one.
 const FILE_HEAD_PX = 34, HUNK_PX = 26, NOTE_PX = 56, PLACEHOLDER_PX = 51, IMAGE_PX = OVERVIEW_IMAGE_PX + 50;
 function diffHeight(path, change) {
   const line = cssPx('--line-h');
@@ -2328,11 +2224,9 @@ function skeleton(path, change) {
   return h('div', { class: 'skeleton', style: `height:${diffHeight(path, change)}px`, 'aria-label': 'Loading' }, h('span'), h('span'), h('span'));
 }
 
-// Changes mode with nothing to show: which branch, whether revue is watching, and the latest commit. Live updates
-// re-render it on every edit, so it reuses what it can: /api/server (only its watcher state is used here) for a few
-// seconds, shared with the status card, and the latest commit until the next `git` live update. The commit is reused
-// only while that server answer is fresh and says the watcher sees every change, and the event stream is up, so at
-// worst it is fetched again every few seconds.
+// Changes mode with nothing to show: which branch, whether revue is watching, and the latest commit. Re-rendered on
+// every edit, so it reuses /api/server for a few seconds, and the latest commit until the next `git` live update while
+// that answer says the watcher sees every change and the event stream is up.
 let emptyLatest = null; // { key, value }
 async function emptyState(t) {
   const branch = checkedOutName();
@@ -2363,8 +2257,8 @@ async function emptyState(t) {
   return box;
 }
 
-// History or Branch mode with no commit to show (noCommit): there are none yet. The first one made shows up by itself
-// while revue is watching (refreshCommits picks it in History, and Branch mode compares it), or on r (reloadAll).
+// History or Branch mode with no commits yet (noCommit). The first one made shows up by itself while revue is watching,
+// or on r.
 async function noCommitsState() {
   const branch = state.mode === 'commit' && state.allBranches ? null : state.head === 'HEAD' ? checkedOutName() : state.head;
   const cached = serverCache && Date.now() - serverCache.at < SERVER_CACHE_MS ? serverCache.value : null;
@@ -2389,8 +2283,8 @@ async function folderEmptyState() {
       : 'Live updates are off. Press r to refresh.'));
 }
 
-// Lazily fetch diffs in the overview as sections scroll into view. Sections that show up together
-// are fetched in one /api/diffs request (opening a collapsed one uses its own _load).
+// Fetch the overview's diffs as their sections scroll into view; sections that show up together share one /api/diffs
+// request.
 let observer, diffQueue = [];
 function observeSections() {
   observer?.disconnect();
@@ -2408,8 +2302,7 @@ function flushDiffs() {
   const secs = diffQueue; diffQueue = [];
   for (let i = 0; i < secs.length; i += 50) loadDiffs(secs.slice(i, i + 50)); // 50: the server's cap
 }
-// Sections whose diff is cached are drawn without a request. Drawing yields to the browser between sections once
-// it has run for DRAW_SLICE ms, so scrolling and input aren't held up while dozens of diffs are drawn.
+// Drawing yields to the browser between sections every DRAW_SLICE ms, so scrolling and input aren't held up.
 const DRAW_SLICE = 30;
 const yieldTask = () => (globalThis.scheduler?.yield ? scheduler.yield() : new Promise(r => setTimeout(r)));
 async function loadDiffs(secs) {
@@ -2440,21 +2333,18 @@ async function loadDiffs(secs) {
 }
 
 // ---------------------------------------------------------------- overview prefetch
-// The overview asks for its diffs once its sections are laid out and seen by the observer. The first screen's are
-// requested as soon as the tree arrives instead (prefetchDiffs), and the observer's request takes them from here
-// (fetchDiffs). Entries are promises, so a request still under way is shared rather than repeated. They are dropped
-// by every new tree (loadTree), and after PREFETCH_MS, so a diff fetched before the file changed is never shown.
+// The first screen's diffs are requested as soon as the tree arrives (prefetchDiffs), and the observer's request takes
+// them from here (fetchDiffs). Entries are promises, so a request under way is shared. Every new tree drops them, and
+// so does PREFETCH_MS, so a diff fetched before the file changed is never shown.
 const PREFETCH_MS = 10000, PREFETCH_MAX = 50; // 50: the server's cap per request
 const PREFETCH_WAIT = 200; // how long the first tree waits for the first diffs (see refresh)
 let prefetched = new Map(); // key -> { at, diff: Promise<string> }
-let earlyCached = new Set(); // the diffKeys of the first screen's diffs that are cached, which aren't asked for
+let earlyCached = new Set(); // first-screen diffKeys already cached, so not asked for
 const prefetchKey = (path, old, status, context) => JSON.stringify([rangeParams(), path, old, status, context]);
 function dropPrefetched() { prefetched = new Map(); earlyCached = new Set(); }
 
-// The changed files the observer would load first: those whose sections (at their placeholder heights, see
-// skeleton) fall within the first screen and the observer's margin. Big diffs start collapsed and aren't loaded, and
-// cached ones (an overview seen before) are drawn without a request. Returns whether any of these sections can be
-// drawn early (loadPrefetched): asked for here, or cached.
+// The changed files whose sections (at their skeleton heights) fall within the first screen and the observer's margin,
+// less big and cached ones. Returns whether any of these sections can be drawn early: asked for here, or cached.
 function prefetchDiffs() {
   const paths = orderedChangedFiles();
   if (!paths.length || needsBase()) return false;
@@ -2475,9 +2365,8 @@ function prefetchDiffs() {
   const at = Date.now();
   for (const p of want) {
     const c = state.tree.changes[p];
-    // A failed prefetch is retried by the section's own request (fetchDiffs), which still sees the rejection. It is
-    // handled here as well: fetchDiffs takes an entry only once its section loads, after the first paint, and never
-    // takes one a newer tree dropped or one for a context changed meanwhile.
+    // A failed prefetch is retried by the section's own request, which still sees the rejection; handled here too,
+    // since fetchDiffs may never take the entry.
     const diff = res.then(r => r.diffs?.[p]);
     diff.catch(() => {});
     prefetched.set(prefetchKey(p, c.oldPath || '', c.status, context), { at, diff });
@@ -2485,8 +2374,7 @@ function prefetchDiffs() {
   return true;
 }
 
-// /api/diffs for the [key, value] pairs `q` (context, then path/old/status per file), served from prefetched diffs
-// where there are some.
+// /api/diffs for the [key, value] pairs `q`, served from prefetched diffs where there are some.
 async function fetchDiffs(q) {
   const context = q.find(([k]) => k === 'context')?.[1] ?? state.context;
   const files = [];
@@ -2504,9 +2392,8 @@ async function fetchDiffs(q) {
   return { diffs };
 }
 
-// Load the first screen's sections (those with prefetched diffs, and those whose diffs are cached) now, without
-// waiting for the observer, whose callbacks Chrome runs only after other pending work (like building the tree).
-// Returns their loading, or null when there are none.
+// Load the first screen's sections (prefetched or cached) now: Chrome runs the observer's callbacks only after other
+// pending work, like building the tree. Returns their loading, or null when there are none.
 function loadPrefetched() {
   const secs = [...document.querySelectorAll('#main .section')].filter(s => s._load && s._it === intent
     && !s.classList.contains('closed')
@@ -2517,8 +2404,8 @@ function loadPrefetched() {
 }
 
 // ---------------------------------------------------------------- commits
-// A page of the history the commit list shows: the branch in the header's, or every branch's. A branch that doesn't
-// exist falls back to the checked-out one (dropHead), and the page is fetched again for it.
+// A page of the commit list: the header's branch, or every branch. A branch that doesn't exist falls back to the
+// checked-out one (dropHead).
 async function fetchLog({ limit, skip }) {
   const head = state.head;
   try {
@@ -2530,10 +2417,8 @@ async function fetchLog({ limit, skip }) {
   }
 }
 
-// more: append the next page. keep: reload at least this many (live updates keep "Load more" pages).
-// render: false when the caller draws the list itself (setMode, once it knows which commit is selected).
-// The list belongs to the page (the branch in the header, all branches or not) rather than to a view, so a commit picked
-// while it loads doesn't drop it: only a newer load of the list does.
+// more: append the next page. keep: reload at least this many. render: false when the caller draws the list itself.
+// The list belongs to the page rather than to a view, so only a newer load of the list drops it.
 async function loadCommits(more = false, keep = 0, render = true) {
   const t = ticket('commits', { page: true });
   const skip = more ? state.commits.length : 0;
@@ -2553,8 +2438,7 @@ async function loadCommits(more = false, keep = 0, render = true) {
   if (more) appendCommits(list);
   else if (render) renderCommits();
 }
-// A live update in History: fetch the first page only, and reload every loaded page ("Load more"
-// included) only when it differs from what's shown.
+// A live update in History: fetch the first page, and reload every loaded page only when it differs.
 async function refreshCommits() {
   const it = intent, t = ticket('commits', { page: true, peek: true });
   const page = await fetchLog({ limit: 200, skip: 0 });
@@ -2562,26 +2446,22 @@ async function refreshCommits() {
   const same = page.every((c, i) => c.sha === state.commits[i]?.sha && c.refs === state.commits[i].refs)
     && (page.length === 200 || page.length === state.commits.length);
   if (!same) await loadCommits(false, state.commits.length);
-  // History had no commit to show (none yet): the first one made is shown, as History opens at the latest. Not when
-  // another view was asked for meanwhile: the commit is that view's to name.
+  // History had no commit yet: show the first one made, unless another view was asked for meanwhile.
   if (it === intent && state.mode === 'commit' && !state.ref && state.commits.length) {
     state.ref = state.commits[0].sha;
     if (!markCommit()) renderCommits();
   }
 }
 
-// The commit state.ref names: from the loaded history, or fetched on its own, since a link or an
-// agent can name a commit older than the loaded pages (or on another branch).
+// The commit state.ref names: from the loaded history, or fetched on its own (a link or an agent can name an older
+// one).
 function currentCommit() {
   return state.commits.find(c => c.sha === state.ref) || refCommits.get(state.ref) || null;
 }
-// Commits looked up on their own, by the ref that named them and by their sha. An answer is about its ref, so it is kept
-// whatever view the page is on by the time it comes (it used to be dropped then, and an answer kept for the commit named
-// last could be another one's). Only the view that asked for it has its short sha replaced by the full one, which the
-// list matches on. A sha always names the same commit, so a commit named by one (or by a short one) is looked up once.
-// A branch or tag name moves, so the commit it names is looked up again whenever a view naming it loads or reloads (a
-// `git` live update, r), and the one found for it before is only shown until then. Returns whether the commit the view
-// names is another one than before.
+// Commits looked up on their own, by the ref that named them and by their sha. An answer is kept whatever view the page
+// is on when it comes; only the view that asked has its short sha replaced by the full one, which the list matches on.
+// A sha is looked up once; a branch or tag name moves, so it is looked up again whenever a view naming it loads (a
+// `git` live update, r). Returns whether the commit changed.
 const refCommits = new Map();
 async function resolveRefCommit() {
   const it = intent, ref = state.ref;
@@ -2632,8 +2512,7 @@ function renderCommits() {
   // As in the tree, the scroll position never moved, so it isn't written back.
 }
 
-// "Load more…": add the new page's rows after the ones shown. Focus on "Load more…" moves to the new one, or to the
-// first new commit once there are no more.
+// "Load more…": add the new page's rows, moving its focus to the new "Load more…" or the first new commit.
 function appendCommits(list) {
   const ul = $('#commits');
   const old = ul.querySelector('li.more'), hadFocus = !!old && old === document.activeElement;
@@ -2652,8 +2531,8 @@ function appendCommits(list) {
   if (next) { rovingStop(ul, 'li[role=option]', next); next.focus({ preventScroll: true }); }
 }
 
-// Move the selection to state.ref without rebuilding the list, as markSelected does in the tree. False when the list
-// has to be drawn again: the commit isn't in it, or a "linked" commit shown first has to go.
+// Move the selection without rebuilding the list. False when the list has to be drawn again (the commit isn't in it, or
+// a "linked" one has to go).
 function markCommit() {
   const ul = $('#commits');
   const row = state.ref && ul.querySelector(`li[data-sha="${CSS.escape(state.ref)}"]`);
@@ -2671,8 +2550,7 @@ function onCommitClick(e) {
   if (!li) return;
   toasted(li.classList.contains('more') ? loadCommits(true) : selectCommit(li.dataset.sha));
 }
-// A merge's subject without the wrapper the forge put around the pull request's title. GitHub's subject has no
-// title ("Merge pull request #12 from user/branch"); it's the first line of the body.
+// A merge's subject without the forge's wrapper. GitHub's has no title; it's the first line of the body.
 function mergeTitle(c) {
   const gitea = /^Merge pull request '(.+)' \(#\d+\) from \S+ into \S+$/.exec(c.subject);
   if (gitea) return gitea[1];
@@ -2707,16 +2585,15 @@ async function selectCommit(sha) {
 }
 
 // ---------------------------------------------------------------- actions
-// The tree and notes of the current range; `params` replace range params (History's branch tip, before its sha is known).
-// The tree's ticket is taken here, as the request starts, and comes with the answer for loadTree.
+// The tree and notes of the current range; `params` replace range params. The tree's ticket is taken as the request
+// starts.
 function fetchTree(params = {}) {
   const t = ticket('tree');
   if (noRange(params)) return Promise.all([{ files: [], changes: {} }, fetchNotes(params), t]);
   return Promise.all([api('/api/tree', params), fetchNotes(params), t]);
 }
-// fetched: a fetchTree() already under way. Returns whether the tree was stored: not when the view it was asked for was
-// replaced meanwhile (another view, mode or commit), nor when a load for the same view that started after it (a live
-// update's) has stored its tree already.
+// fetched: a fetchTree() already under way. Returns whether the tree was stored: not when its view was replaced, nor
+// when a newer load for the same view stored its tree already.
 async function loadTree(fetched = null) {
   const it = intent;
   const { mode, base, head, ref } = state;
@@ -2726,7 +2603,7 @@ async function loadTree(fetched = null) {
   } catch (e) {
     // The error of a view left meanwhile is no one's, and neither is what it would fall back to.
     if (it !== intent) return false;
-    // A base, branch or commit that doesn't exist: show what it falls back to instead (see dropBase), and load that.
+    // A ref that doesn't exist: fall back (see dropBase) and load that.
     if (mode === 'branch' && base && missingRef(e, base)) await dropBase(base);
     else if (mode === 'branch' && head !== 'HEAD' && missingRef(e, head)) await dropHead(head);
     else if (mode === 'commit' && ref && missingRef(e, ref)) await dropRef(ref);
@@ -2735,10 +2612,9 @@ async function loadTree(fetched = null) {
   }
   if (!t.apply()) return false;
   dropPrefetched(); // diffs fetched before this tree may be out of date
-  // A live update usually brings the same tree back (the event was for a file whose counts didn't
-  // change, or for the index); then the tree and its folders are left as they are.
-  // Each change's version tag ("v") is left out: it moves with every edit, which the tree doesn't show. When only tags
-  // moved, they are copied into the tree in place, which keeps what is derived from it (perTree).
+  // A live update usually brings the same tree back, and then it is left as it is. Version tags ("v") are left out of
+  // the signature, since they move with every edit; when only they moved, they are copied in place, which keeps what
+  // perTree derived.
   const sig = JSON.stringify([rangeParams(), tree], (k, v) => (k === 'v' && typeof v === 'string' ? undefined : v));
   if (sig !== state.treeSig) { state.treeSig = sig; state.tree = tree; state.treeDirty = true; }
   else for (const [p, c] of Object.entries(tree.changes)) state.tree.changes[p].v = c.v;
@@ -2747,29 +2623,23 @@ async function loadTree(fetched = null) {
 }
 
 const needsBase = () => state.mode === 'branch' && !state.base;
-// No range to list or compare: Branch mode with no base (the repo has no main, master, develop...), which waits for the
-// user to pick one rather than let the server compare with HEAD, and a view with no commit (noCommit). `params` replace
-// range params (History's branch tip names its commit).
+// No range: Branch mode with no base (which waits for the user to pick one rather than compare with HEAD), or no commit
+// (noCommit). `params` replace range params.
 const noRange = (params = {}) => (noCommit() && !params.ref) || needsBase();
 // The checked-out branch has no commits yet (a repo with no commits, or a branch born with `git switch --orphan`).
 const unborn = () => state.head === 'HEAD' && state.info?.hasHead === false;
-// No commit to show, where the server would look up HEAD, which doesn't exist: History when no commit is named and the
-// list is empty, and Branch mode on an unborn branch, which has added nothing to compare with any base (so this comes
-// before asking for a base, which a repo with no commits has none of to offer).
+// No commit to show, where the server would look up HEAD, which doesn't exist: History with no commit named and an
+// empty list, and Branch mode on an unborn branch (checked before asking for a base, which such a repo may lack).
 const noCommit = () => (state.mode === 'commit' && !state.ref && !state.commits.length) || (state.mode === 'branch' && unborn());
 
-// Whether a request failed because `name`, one of the refs the view names, doesn't exist (or isn't a name check_ref
-// accepts). These are the server's messages that name the ref they are about, so an error about another ref, or any
-// other error, is never taken for it: git's "bad revision" (a base, or /api/log's branch), the tree listing's "Not a
-// valid object name" (a branch or commit), the notes' "unknown revision" (a commit) and check_ref's "bad ref".
+// Whether a request failed because `name`, a ref the view names, doesn't exist or isn't valid. Only the server's
+// messages that name that very ref count, so no other error is taken for it.
 const missingRef = (e, name) => [`fatal: bad revision '${name}'`, `fatal: Not a valid object name ${name}`,
   `unknown revision: ${name}`, `bad ref: ${name}`].includes(e.message);
 
-// A base, branch or commit that doesn't exist (an old link, a typo, a deleted branch) can come from the URL, Back, or a
-// live update. Each is replaced by what the view falls back to, and a toast says so; a view that moved on meanwhile is
-// left alone.
-// The base: the default base, or none when there is no default, which asks for one ("Choose a base branch"). The
-// default comes from /api/info, which may still be on its way on startup.
+// A base, branch or commit that doesn't exist (an old link, a typo, a deleted branch) is replaced by what the view
+// falls back to, with a toast; a view that moved on meanwhile is left alone.
+// The base falls back to the default from /api/info, or to none, which asks for one.
 async function dropBase(base) {
   const it = intent;
   await infoLoaded;
@@ -2779,7 +2649,7 @@ async function dropBase(base) {
   toast(`Base '${base}' doesn't exist${fallback ? `; comparing with ${fallback}` : ''}`);
   syncControls();
 }
-// The branch in the header (Branch mode's head, History's branch): the checked-out branch, named from /api/info.
+// Branch mode's head or History's branch falls back to the checked-out branch.
 async function dropHead(head) {
   const it = intent;
   await infoLoaded;
@@ -2788,8 +2658,7 @@ async function dropHead(head) {
   toast(`Branch '${head}' doesn't exist; showing ${checkedOutName() || 'HEAD'}`);
   syncControls();
 }
-// History's commit: the latest commit, which History opens at, fetched here since the list may still be on its way.
-// In a repo with no commits there is none, and History shows what it shows without one.
+// History's commit falls back to the latest. A repo with no commits has none.
 async function dropRef(ref) {
   const it = intent;
   const [latest] = await fetchLog({ limit: 1, skip: 0 });
@@ -2806,16 +2675,13 @@ const afterPaint = () => new Promise(r => {
   setTimeout(r, 1000);
 });
 
-// tree: a loadTree() already started (setMode starts it early). The intent's `select` is a view to show once the tree
-// is in ({ file, line, endLine, side, view }, as from parseView), so a link to a file renders that file and never the
-// overview first. force: draw the main pane again even where nothing seems to have changed (the r key).
-// The page draws nothing before /api/info is in, whichever way the view was asked for: info names the checked-out branch
-// and the default base that Branch mode's title and Changes' empty state show. The wait comes before the tree is
-// awaited, so a tree that fails is reported once info is in, in the order the page would have drawn it.
-// A refresh draws only for the intent it was asked for (the one current when it was called): a newer view, mode change
-// or commit pick drops it, even when its tree is in, since the state is the newer view's. Within the intent, one whose
-// tree a newer load (a live update) superseded returns before drawing anything, so resetFile, select and force wait on
-// the intent for the refresh that does draw, and a file pick drops select and resetFile.
+// tree: a loadTree() already started. The intent's `select` is a view to show once the tree is in, so a link to a file
+// never draws the overview first. force: draw everything again (r).
+// Nothing is drawn before /api/info is in (it names the checked-out branch and default base); the wait comes before the
+// tree's, so a tree that fails is reported after it.
+// A refresh draws only for the intent current when it was called. Within it, one whose tree a newer load superseded
+// returns before drawing, so resetFile, select and force wait on the intent for the refresh that draws; a file pick
+// drops select and resetFile.
 async function refresh({ resetFile = false, tree = null, force = false } = {}) {
   const it = intent;
   if (resetFile) it.resetFile = true;
@@ -2838,35 +2704,31 @@ async function refresh({ resetFile = false, tree = null, force = false } = {}) {
   it.resetFile = false; it.select = null; it.force = false;
   if (resetFile) state.file = null;
   if (select) { if (it.drawer) closeDrawer(); if (setFile(select.file ?? null, select)) state.treeDirty = true; }
-  // A diff whose change is gone (a live update that reverted the edit, another commit that didn't touch the file) has
-  // nothing left to show: the file goes to the view an unchanged one opens in (setFile), and the hash says so below.
-  // It stays there if the change comes back, as a view the page picked for a file does.
+  // A diff whose change is gone has nothing to show: the file goes to the view an unchanged one opens in, and stays
+  // there if the change comes back.
   if (state.file && state.view === 'diff' && !state.tree.changes[state.file]) state.view = unchangedView(state.file, state.line);
   const dirty = state.treeDirty;
   if (dirty) expandChanged(); else markSelected();
   writeHash();
   const prefetch = !state.file && $('#main').dataset.key !== key() && prefetchDiffs();
-  // The main pane goes first and the tree is built after it is painted: a big tree takes a while to build and lay
-  // out, and the changes are what the page is for. The first diffs go before the tree too.
+  // The main pane and the first diffs go first; the tree, which takes a while, is built after they are painted.
   const shown = renderMain({ force });
   if (dirty || prefetch) {
     await afterPaint();
-    // The tree waits for them, up to PREFETCH_WAIT ms, and for their frame to be painted. Not once a newer view was asked
-    // for: the prefetched diffs are keyed by the range in state, which is that view's.
+    // The tree waits up to PREFETCH_WAIT ms for them. Not once a newer view was asked for: the prefetched diffs are
+    // keyed by the range in state.
     const diffs = prefetch && it === intent && loadPrefetched();
     if (diffs) { await Promise.race([diffs, new Promise(r => setTimeout(r, PREFETCH_WAIT))]); await afterPaint(); }
-    // The tree is built even then: until the newer view is drawn, this one is on the page, and its tree is the one to
-    // pick files from.
+    // Built even then: until the newer view is drawn, this one is on the page.
     if (state.treeDirty) renderTree();
   }
   if (select?.file) document.querySelector(`#tree .node[data-path="${CSS.escape(select.file)}"]`)?.scrollIntoView({ block: 'nearest' });
   await shown;
 }
 
-// A view whose tree failed to load, with nothing to fall back to (loadTree), is its error: drawn in place of the last
-// view's rows, which belong to another range. The view is on the page then, so it counts as shown (notes go on it,
-// Ctrl+click and Clear all work), and its notes are loaded, since the notes bar would otherwise still count the last
-// view's while Clear all clears this one's. A view drawn already keeps its rows when a live update fails.
+// A view whose tree failed with nothing to fall back to is drawn as its error in place of the last view's rows. It then
+// counts as shown, and its notes are loaded, so the notes bar matches what Clear all would clear. A view drawn already
+// keeps its rows when a live update fails.
 function showLoadError(it, e) {
   const main = $('#main');
   main.replaceChildren(h('div', { class: 'placeholder' }, 'Error: ' + e.message));
@@ -2876,15 +2738,13 @@ function showLoadError(it, e) {
   fetchNotes().then(storeNotes);
 }
 
-// The view an unchanged file opens in, which has no diff: markdown rendered and an SVG drawn (hasPreview), anything
-// else in the file view, which a target line always needs, since only it numbers the lines.
+// Its preview (hasPreview), else the file view, which a target line needs, since only it numbers the lines.
 const unchangedView = (path, line) => !line && hasPreview(path) ? 'preview' : 'file';
 
-// Set the selected file and how to show it. Returns whether a folder had to open to show it in the tree.
-// A plain folder has no overview: no file (startup without one in the link, Esc) opens the root's README in preview,
-// and only a folder without one shows the empty state.
+// Set the selected file and view. Returns whether a folder had to open. In a plain folder, no file opens the root's
+// README, and only a folder without one shows the empty state.
 function setFile(path, { line = null, endLine = null, side = 'new', view = null } = {}) {
-  if (noCommit()) path = null; // no commit, no files (a link may name one): the empty state says so instead
+  if (noCommit()) path = null; // no commit, no files (a link may name one)
   if (!path && state.mode === 'folder') { path = readmeIn(''); line = null; view = null; }
   state.file = path;
   state.fileSide = side;
@@ -2895,8 +2755,7 @@ function setFile(path, { line = null, endLine = null, side = 'new', view = null 
     if (!change) state.view = !line && view && view !== 'diff' ? view : unchangedView(path, line);
     else if (view) state.view = view;
     else if (line) state.view = 'file';
-    // The view the user last picked with the tabs or f, not one forced for the previous file (an
-    // unchanged file opens in the file view, a target line needs it).
+    // The view the user last picked, not one forced for the previous file.
     else state.view = state._viewPref || 'diff';
     if (state.view === 'preview' && (line || !hasPreview(path))) state.view = line || !change ? 'file' : 'diff';
   }
@@ -2907,8 +2766,7 @@ function setFile(path, { line = null, endLine = null, side = 'new', view = null 
 function selectFile(path, opts = {}) {
   if (!opts.keepDrawer) closeDrawer();
   intent.select = null; intent.resetFile = false;
-  // Rebuild the tree only when it changed or a folder has to open; moving between visible files
-  // (j/k) just moves the highlight.
+  // Rebuild the tree only when it changed or a folder has to open; j/k just moves the highlight.
   const opened = setFile(path, opts);
   if (opened || state.treeDirty || !markSelected()) renderTree();
   writeHash();
@@ -2923,7 +2781,7 @@ function setView(v) {
   state.view = v; state._viewPref = v;
   writeHash(); renderMain();
 }
-// Before/After in the file view: the side is part of the view, so the hash keeps it (a reload, Back, a copied link).
+// Before/After in the file view; the side is part of the view, so the hash keeps it.
 function setSide(side) {
   state.fileSide = side;
   writeHash(); renderMain();
@@ -2934,15 +2792,12 @@ function cycleView() {
   setView(views[(views.indexOf(state.view) + 1) % views.length]);
 }
 
-// keepRef: show state.ref even if it isn't in the branch's recent history (a link or an agent asked for it).
-// select: the view to show once loaded, and scroll a position to restore (Back). They go on the new intent at once (see
-// refresh), so a view, file or commit picked while the mode loads replaces them. Everything up to the first await runs
-// at once, so the requests go out before the caller goes on (main() wires the page meanwhile).
-// The intent is settled once state holds its whole range: at once, except in Branch mode without a base while the page
-// loads (it compares with /api/info's default base, so its tree waits for info) and in History with no commit named
-// (it opens at the first commit of its list). After each await the mode gives up if another view was asked for
-// meanwhile: the state, and the draw, are that view's then.
-// A plain folder has the one mode, 'folder' (enterFolder), and no other.
+// keepRef: show state.ref even if it isn't in the branch's recent history. select, scroll: the view to show once loaded
+// and a position to restore (Back), on the new intent. Everything up to the first await runs at once, so the requests
+// go out before the caller goes on.
+// The intent is settled once state holds its whole range: at once, except in Branch mode without a base while /api/info
+// loads and in History with no commit named. After each await the mode gives up if another view was asked for.
+// A plain folder has one mode, 'folder' (enterFolder).
 async function setMode(mode, { keepRef = false, select = null, scroll = null } = {}) {
   if (isFolder() && mode !== 'folder') return;
   const it = newIntent({ select, restoreScroll: scroll, settled: false });
@@ -2961,17 +2816,15 @@ async function setMode(mode, { keepRef = false, select = null, scroll = null } =
     }
     state.base ||= state.info.defaultBase;
   }
-  // When the range is already known, fetch the tree alongside the history.
   const known = mode !== 'commit' || (keepRef && !!state.ref);
   if (known) settle(it);
   let tree = known ? loadTree() : null;
-  // Handled where refresh() awaits it, but it may fail before then (/api/info is slower), or never be awaited (another
-  // view was asked for meanwhile).
+  // Awaited in refresh(), but it may fail before then or never be awaited.
   tree?.catch(() => {});
   if (mode === 'commit') {
-    // No commit chosen yet: History opens at the branch's latest commit, which is the first one /api/log returns, so
-    // its tree is fetched by the branch name alongside the history. (With all branches listed, the first commit may
-    // be another branch's, so then the tree waits for the list. A HEAD with no commits yet has no tree to fetch.)
+    // No commit chosen: History opens at the branch's latest, the first /api/log returns, so its tree is fetched by
+    // branch name alongside. Not with all branches listed (the first may be another branch's), nor for a HEAD with no
+    // commits.
     const tip = !known && !state.allBranches && !unborn() ? fetchTree({ ref: state.head }) : null;
     tip?.catch(() => {});
     // A kept ref is looked up alongside the history (a no-op when the history has it).
@@ -2982,11 +2835,8 @@ async function setMode(mode, { keepRef = false, select = null, scroll = null } =
       return;
     }
     if (!state.ref || (!keepRef && !state.commits.some(c => c.sha === state.ref))) state.ref = state.commits[0]?.sha || null;
-    // The tip's tree is the one to show when the first commit is (a commit picked earlier may still be in the list),
-    // unless the branch moved between the tip's answer and the list's: then it is an older commit's, and was shown under
-    // the first commit's title. The tree names the commit it listed (`commit`); when that is another one, or the tip
-    // failed, the tree is fetched by the first commit's sha. (Not once another view was asked for meanwhile: that view
-    // loads its own.)
+    // The tip's tree is the first commit's, unless the branch moved between the two answers: then, or if the tip
+    // failed, the tree is fetched by the first commit's sha. Not once another view was asked for.
     if (tip && state.ref && state.ref === state.commits[0]?.sha) {
       const sha = state.ref;
       const atTip = tip.then(r => { if (r[0].commit !== sha) throw new Error('the branch moved'); return r; });
@@ -2999,8 +2849,7 @@ async function setMode(mode, { keepRef = false, select = null, scroll = null } =
   await refresh({ tree });
 }
 
-// The intent's whole range is in state now (see setMode). A live update that came while it wasn't runs now, for the view
-// as it is (see run).
+// The intent's whole range is in state now: run the live update that came while it wasn't.
 function settle(it) {
   it.settled = true;
   if (it.due) { const full = it.due === 'full'; it.due = null; liveUpdate(full); }
@@ -3035,9 +2884,8 @@ function syncControls() {
   document.querySelectorAll('button[data-theme]').forEach(b => b.setAttribute('aria-checked', b.dataset.theme === state.theme));
   $('#context-select').value = $('#more-context').value = state.context;
   $('#changed-only').checked = state.changedOnly;
-  // The branch lists come from /api/info, which may still be on its way while the page loads: the ResizeObserver on
-  // #main (wireNarrow), the theme menu and the s and w keys get here then too. setMode calls this again once it's in.
-  // A plain folder has none (its info has no branches), and the controls are hidden.
+  // The branch lists come from /api/info, which may not be in yet (the ResizeObserver, the theme menu, s and w get here
+  // early); setMode calls this again. A plain folder has none.
   if (!state.info || isFolder()) return;
   const opts = (sel, val, extra = []) => {
     sel.textContent = '';
@@ -3049,8 +2897,8 @@ function syncControls() {
   syncBranchPicker();
 }
 
-// The header picker sets state.head: 'HEAD' is the checked-out branch, anything else is view-only.
-// A detached HEAD comes as its short sha with `detached` set: named like a branch, but not called one.
+// 'HEAD' is the checked-out branch, anything else is view-only. A detached HEAD comes as its short sha with `detached`
+// set.
 function syncBranchPicker() {
   const { branch: cur, branches, detached } = state.info;
   if (state.head === cur) state.head = 'HEAD';
@@ -3087,7 +2935,7 @@ async function checkout() {
     const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     if (data.error) return alert(`Could not check out ${b}: ${data.error}`);
     await loadInfo();
-    // The view asked for while git switch ran (if any) is drawn with the new info; otherwise the mode is loaded again.
+    // A view asked for while git switch ran is drawn with the new info; otherwise the mode loads again.
     if (it !== intent) return;
     state.head = 'HEAD';
     await setMode(state.mode);
@@ -3147,8 +2995,8 @@ function identAt(x, y) {
   return { td, name, range, col: s };
 }
 
-// Which file, side of the range and line number a code cell shows, and the same for the other side (`other`, whose
-// line is 0 when the row has none there: an added or removed line, or the file view).
+// Which file, side and line a code cell shows, and the same for the other side (`other`, line 0 when the row has none
+// there).
 function cellContext(td) {
   const table = td.closest('table'), row = td.parentElement;
   let side = 'new', num;
@@ -3170,12 +3018,9 @@ function setDefHover(hit) {
   else CSS.highlights.delete('def-link');
 }
 
-// A lookup can take a while. One that answers after the view changed (Esc to the overview, j to another file, another
-// commit or mode, Back) is dropped, with its picker and toasts: they would pull the user back from where they went, or
-// speak of a view they left.
+// A lookup that answers after the view changed is dropped, with its picker and toasts, which would pull the user back.
 async function goToDefinition(hit, x, y) {
-  // The lookup is in the range of the view asked for last, and the rows clicked are the last view's until that one is
-  // on the page: a click then is ignored.
+  // Until the view asked for last is on the page, the rows clicked are another view's: ignore the click.
   if (!intent.shown) return;
   const at = cellContext(hit.td);
   const clicked = viewKey(), moved = () => viewKey() !== clicked;
@@ -3184,9 +3029,8 @@ async function goToDefinition(hit, x, y) {
   try {
     res = await find(at);
     if (moved()) return;
-    // Nothing on the clicked side: a call in the old half of a split diff to a function this change adds, or one on
-    // the new side to a function it removes. Look on the other side, from the same line if the row has one there.
-    // A plain folder's files have one side.
+    // Nothing on the clicked side (a call in the old half to a function this change adds, or the reverse): look on the
+    // other side. A plain folder's files have one side.
     if (!res.jump && !res.candidates.length && state.mode !== 'folder') {
       const other = await find(at.other);
       if (moved()) return;
@@ -3221,9 +3065,9 @@ function onPopState(e) {
   return applyView(hashView(), e.state?.scroll ?? null);
 }
 
-// The tied definitions, as a menu. Closing it removes the focused item, which would drop focus to the page, so focus
-// goes back to the main pane: where the click was, and where a picked definition opens. Tab closes it too, as it does
-// the header's menus, and focus moves on from the picker's place in the page (its end) without being sent anywhere.
+// The tied definitions, as a menu. Closing it removes the focused item, so focus goes back to the main pane, where a
+// picked definition opens. Tab closes it too, as in the header's menus, and focus moves on from the picker's place in
+// the page.
 let picker = null;
 function closePicker(refocus = true) {
   if (!picker) return;
@@ -3254,9 +3098,8 @@ function showPicker(name, defs, side, x, y) {
   items[0].focus();
 }
 
-// A load started from the page's own controls (a mode key, tab or select, a commit, base or branch picked, r, Load more,
-// all branches): its error is toasted, as Back's and an agent's are, instead of left uncaught. A view's own error is
-// drawn in the main pane too (showLoadError).
+// A load from the page's own controls has its error toasted rather than left uncaught (its view's error is also drawn,
+// showLoadError).
 const toasted = (p) => p.catch(e => toast(e.message));
 let toastTimer;
 function toast(msg) {
@@ -3293,13 +3136,12 @@ function wireDefinitions() {
 }
 
 // ---------------------------------------------------------------- live updates
-// Agents (the MCP server) send views through /api/navigate. Only the most recently focused revue
-// tab follows, so several open tabs don't all jump; if that tab closed, every tab follows.
+// Agents send views through /api/navigate. Only the most recently focused tab follows, so open tabs don't all jump; if
+// it closed, every tab follows.
 const TAB_ID = Math.random().toString(36).slice(2);
 function claimTab() { store.set('activeTab', TAB_ID); }
-// A tab that goes away (closed, or left for another page) gives up its claim. Firefox can stop a closing tab's pagehide
-// handler at its first localStorage access, so the tab first tells the others that it's going, on a BroadcastChannel
-// (same origin, like localStorage), and they drop its claim themselves.
+// A tab that goes away gives up its claim. Firefox can stop a closing tab's pagehide handler at its first localStorage
+// access, so it first says so on a BroadcastChannel, and the others drop its claim.
 function releaseTab(id) { if (store.get('activeTab') === id) store.del('activeTab'); }
 function wireActiveTab() {
   claimTab();
@@ -3343,9 +3185,8 @@ async function onNavigate(v) {
 }
 
 // ---------------------------------------------------------------- server status
-// The card under the live-updates dot, shown while the dot is hovered or focused. It fetches /api/server each time
-// it opens, so the numbers are current.
-let liveState = 'connecting'; // 'connecting', 'on' or 'off': the event stream, as connectEvents sees it
+// The card under the live-updates dot, shown while it is hovered or focused, fetching /api/server each time it opens.
+let liveState = 'connecting'; // the event stream's state
 let gitEvents = 0;            // how many `git` live updates (and reconnects) this tab has seen
 // The last /api/server answer and when it came, shared by the status card and the empty state.
 let serverCache = null;
@@ -3399,7 +3240,7 @@ function wireStatusCard() {
       .then(() => { if (n === seq) renderStatus(); });
   };
   const close = () => { card.hidden = true; dot.setAttribute('aria-expanded', 'false'); };
-  // Open while the pointer is over the dot or its card, or while the dot has focus (a click focuses it too).
+  // Open while the dot or its card is hovered, or the dot has focus.
   wrap.addEventListener('pointerenter', open);
   wrap.addEventListener('pointerleave', () => { if (document.activeElement !== dot) close(); });
   dot.addEventListener('focus', open);
@@ -3412,13 +3253,10 @@ function wireStatusCard() {
   });
 }
 
-// Everything a commit, branch switch or other git change can move, loaded again: History's commit list
-// (refreshCommits, which keeps the commit picked), /api/info (HEAD, the branches) and the tree. A live update runs it,
-// and so does r (force: the main pane is drawn again too), which is how to catch up when live updates are off.
-// While the view asked for last doesn't hold its whole range yet (History waiting for its commit list), it is only noted
-// as due, and runs once the range is set (settle): before then it would load and draw a range that is only half set.
-// When another view is asked for meanwhile, the commit list and info it loaded still apply to the page, but the tree is
-// that view's to load and draw.
+// Everything a git change can move, loaded again: History's commit list (keeping the commit picked), /api/info and the
+// tree. A live update runs it, and so does r (force: redraw too), which catches up when live updates are off. It waits
+// for an unsettled intent (settle). When another view is asked for meanwhile, the list and info still apply, but the
+// tree is that view's to load.
 async function reloadAll({ force = false } = {}) {
   const it = intent;
   if (!it.settled) { it.due = 'full'; return; }
@@ -3434,9 +3272,8 @@ async function reloadAll({ force = false } = {}) {
 }
 let liveUpdate = () => {}; // connectEvents' run, for settle
 
-// It connects before the first render, so an edit made while the page loads isn't missed. Until `started` resolves
-// (the first render is done), updates only note that one is due, and the one due runs then: a refresh racing the first
-// render would just do the same work twice. Navigate and notes events wait the same way.
+// Connected before the first render, so an edit made while the page loads isn't missed. Until `started` resolves,
+// updates and navigate and notes events only note that they are due.
 function connectEvents(started) {
   const live = $('#live');
   const es = new EventSource('/api/events?nav=1');
@@ -3445,10 +3282,8 @@ function connectEvents(started) {
     .then(loaded => { if (loaded) reapplyNotes(); }).catch(e => toast(e.message)));
   let pending = null, dropped = false, ready = false;
   let due = null; // before the first render: 'full' (a refresh) or 'check' (see onopen)
-  // full: refresh everything. Otherwise only fetch the tree again and refresh from it: an edit that keeps a file's line
-  // counts moves only its version tag, which the tree's signature leaves out, and a refresh redraws only what moved.
-  // An update works within the view asked for last (its intent): it waits while that view's range is only half set (as
-  // reloadAll does), and draws nothing once another view is asked for.
+  // full: refresh everything; otherwise fetch the tree and refresh from it (an edit that keeps the line counts moves
+  // only a version tag). It waits for an unsettled intent, and draws nothing once another view is asked for.
   const run = liveUpdate = async (full = true) => {
     if (!ready) { due = full || due === 'full' ? 'full' : 'check'; return; }
     const it = intent;
@@ -3460,18 +3295,16 @@ function connectEvents(started) {
     } catch (e) { toast(`Live update failed: ${e.message}`); }
   };
   started.then(() => { ready = true; if (due) run(due === 'full'); due = null; });
-  // kind: 'worktree' or 'git', as the server sends it. History and Branch compare commits only, so edits
-  // to working files can't change them. A plain folder's updates are all `worktree`.
+  // kind: 'worktree' or 'git'. History and Branch compare commits only, so working-file edits can't change them.
   const update = (kind) => {
     if (kind !== 'worktree') gitEvents++;
     if (kind === 'worktree' && state.mode !== 'working' && state.mode !== 'folder') return;
     clearTimeout(pending);
     pending = setTimeout(run, 150);
   };
-  // Changes made while the stream was down (sleep, a server restart) sent no message, so a reconnect
-  // refetches everything; after a restart the in-memory notes are gone too.
-  // The browser opens the stream a little after the first requests, so they can be answered before it is registered,
-  // and an edit in between would send nothing. When the tree came back first, it is checked once more.
+  // A reconnect refetches everything, since changes made while the stream was down sent no message (and a restart lost
+  // the notes). The stream opens a little after the first requests, so an edit in between sends nothing: if the tree
+  // came back first, it is checked once more.
   const label = $('#live-label');
   let opened = false;
   es.onopen = () => {
@@ -3493,7 +3326,7 @@ const THEME_ICON = {
   dark: svgIcon('<path d="M13.5 9.5A5.5 5.5 0 0 1 6.5 2.5a5.5 5.5 0 1 0 7 7z"/>'),
 };
 
-// applyTheme lives in theme.js, which index.html loads without defer so the saved theme applies before first paint.
+// applyTheme is in theme.js, loaded without defer so the saved theme applies before first paint.
 function setTheme(t) { state.theme = t; prefs.set('theme', t); applyTheme(t); syncPreviewThemes(); syncControls(); }
 function setContext(c) { state.context = c; prefs.set('context', c); syncControls(); renderMain(); }
 function wireThemeMenu() {
@@ -3523,8 +3356,8 @@ function wireThemeMenu() {
   document.addEventListener('pointerdown', (e) => { if (!menu.hidden && !e.target.closest('#theme')) close(false); });
 }
 
-// Narrow windows: the overflow menu holds context, the theme and the shortcut list. Context shows only where the
-// toolbar's would (style.css), and the arrows skip it while it is hidden.
+// Narrow windows' overflow menu: context, the theme and the shortcut list. Context shows only where the toolbar's would
+// (style.css), and the arrows skip it then.
 function wireMoreMenu() {
   const btn = $('#more-btn'), menu = $('#more-menu');
   const items = () => [...menu.querySelectorAll('button, select')].filter(el => el.getClientRects().length);
@@ -3544,8 +3377,8 @@ function wireMoreMenu() {
   menu.addEventListener('keydown', (e) => {
     const list = items(), i = list.indexOf(document.activeElement);
     if (e.key === 'Escape') close(true);
-    // On the Context select, Up and Down move through the popover like everywhere else in it (instead of changing
-    // the value); Space or Alt+Down opens its list.
+    // On the Context select, Up and Down move through the popover rather than change the value; Space or Alt+Down opens
+    // it.
     else if (e.target.matches('select') && e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Tab') return;
     else if (e.key === 'ArrowDown') list[(i + 1) % list.length].focus();
     else if (e.key === 'ArrowUp') list[(i - 1 + list.length) % list.length].focus();
@@ -3556,12 +3389,10 @@ function wireMoreMenu() {
   document.addEventListener('pointerdown', (e) => { if (!menu.hidden && !e.target.closest('#more')) close(false); });
 }
 
-// Clear all clears the notes of the view asked for last, so it is disabled until that view is on the page: before then
-// the notes shown are the last view's (see newIntent).
+// Disabled until the view asked for last is on the page: before then the notes shown are the last view's.
 function syncClearAll() {
   $('#notes-clear').setAttribute('aria-disabled', String(!intent.shown));
 }
-// The notes menu in the toolbar: Clear.
 function wireNotesMenu() {
   const btn = $('#notes-menu-btn'), menu = $('#notes-menu');
   const close = (refocus) => {
@@ -3588,15 +3419,13 @@ function wireNotesMenu() {
   document.addEventListener('pointerdown', (e) => { if (!menu.hidden && !e.target.closest('#notes-more')) close(false); });
 }
 
-// Narrow windows (the media query in style.css): the sidebar is a drawer, and the branch picker and the base
-// select move to its top, out of the one-row header.
+// Narrow windows (style.css): the sidebar is a drawer, with the branch picker and base select moved to its top.
 const narrowMQ = matchMedia('(max-width: 760px)');
 const drawerOpen = () => document.body.classList.contains('drawer-open');
-// What Tab can reach in the drawer now (hidden parts, like the commit list's divider outside History, left out).
+// What Tab can reach in the drawer now (hidden parts left out).
 const drawerStops = () => [...$('#side').querySelectorAll('button, select, input, [tabindex="0"]')]
   .filter(el => !el.disabled && el.getClientRects().length);
-// Closing hides #side, which would drop focus to the body: when focus was in it (or already lost), it moves to
-// `returnTo`.
+// Closing hides #side, which would drop focus to the body: when focus was in it (or lost), it moves to `returnTo`.
 function setDrawer(open, returnTo = null) {
   const had = $('#side').contains(document.activeElement) || document.activeElement === document.body;
   document.body.classList.toggle('drawer-open', open);
@@ -3627,7 +3456,7 @@ function wireDrawer() {
   place();
 }
 
-// The divider between the commit list and the file tree. Its position is per server (localStorage), in pixels.
+// The divider between the commit list and the file tree; its position is kept per server, in pixels.
 function wirePaneSplit() {
   const split = $('#pane-split'), pane = $('#commits-pane'), side = $('#side');
   const MIN = 60, max = () => side.clientHeight - 140; // leave room for the filter and a few files
@@ -3687,8 +3516,8 @@ function wireKeysPanel() {
 }
 
 // ---------------------------------------------------------------- wiring
-// Draggable sidebar width, kept between 180px and 300px short of the window width. The saved width
-// may come from a bigger screen, so clamp it on load and whenever the window resizes.
+// Draggable sidebar width, between 180px and 300px short of the window width, clamped on load and resize since the
+// saved width may come from a bigger screen.
 function wireSideWidth() {
   const side = $('#side'), rz = $('#resizer');
   const setSide = (w) => { side.style.width = Math.max(180, Math.min(window.innerWidth - 300, w)) + 'px'; };
@@ -3722,8 +3551,8 @@ function wire() {
   // Selects blur after a change (like #view-branch) so the keyboard shortcuts work again right away.
   $('#context-select').addEventListener('change', (e) => { e.target.blur(); setContext(e.target.value); });
   $('#changed-only').addEventListener('change', (e) => { state.changedOnly = e.target.checked; prefs.set('changedOnly', e.target.checked ? '1' : '0'); renderTree(); });
-  // A new filter shows all its matches, even in folders closed earlier.
-  // Typing rebuilds the tree once it pauses (100 ms); Enter and Esc act on the current text right away.
+  // A new filter shows all its matches, even in folders closed earlier. Typing rebuilds the tree once it pauses; Enter
+  // and Esc act at once.
   let filterTimer = null;
   const applyFilter = () => { clearTimeout(filterTimer); state.filter = $('#filter').value; state.collapsed.clear(); renderTree(); };
   $('#filter').addEventListener('input', () => { clearTimeout(filterTimer); filterTimer = setTimeout(applyFilter, 100); });
@@ -3773,8 +3602,7 @@ function wire() {
   });
 }
 
-// The server reports `stale` when its code on disk changed after it started (an upgrade or rebuild of
-// revue). This page came from disk, so it may call endpoints that server doesn't have.
+// `stale`: the server's code on disk changed after it started, so this page may call endpoints it doesn't have.
 function setInfo(info) {
   state.info = info;
   $('#stale').hidden = !info.stale;
@@ -3782,20 +3610,17 @@ function setInfo(info) {
   document.body.classList.toggle('plain-folder', info.git === false);
   $('#folder-tag').hidden = info.git !== false;
 }
-// /api/info belongs to the page, not a view: whoever asked for it (startup, a live update, r, Check out), the answer
-// stored last is the newest one asked for.
+// /api/info belongs to the page, not a view: the answer stored last is the newest one asked for.
 function loadInfo() {
   const t = ticket('info', { page: true });
   return api('/api/info').then(i => { if (t.apply()) setInfo(i); return i; });
 }
-let infoLoaded = null; // the first /api/info (main), for what needs state.info before the page is first drawn
+let infoLoaded = null; // the first /api/info (main)
 
-// The requests go out first, then the page is wired while they're under way (wire() measures the layout, which takes
-// a while on a big page), and the view the URL names (a file and lines included) is rendered once.
-// A plain folder is only known once /api/info is in, and the page starts the URL's mode before then (a link with no mode
-// is Changes). Info's answer then enters folder mode (enterFolder) as a new intent, before anything is drawn, which
-// drops the first mode's draw as any newer view would; its requests were answered with the folder's files, since the
-// server ignores the view there, except History's /api/log, which fails and is ignored.
+// The requests go out first, the page is wired while they're under way, and the URL's view is rendered once.
+// A plain folder is only known once /api/info is in: its answer then enters folder mode as a new intent before anything
+// is drawn, dropping the first mode's draw. The server ignores the view in a folder, so those requests got the folder's
+// files, except /api/log, whose failure is ignored.
 let folderShown = null;
 function enterFolder() {
   folderShown = setMode('folder', { select: folderView(hashView()) });
@@ -3806,8 +3631,7 @@ async function main() {
   const v = hashView();
   let started;
   connectEvents(new Promise(r => { started = r; }));
-  // /api/info loads alongside the first tree and history; only branch mode without a base needs it
-  // first, for the default base (setMode waits for it then). Nothing is drawn before it is in (refresh).
+  // Loaded alongside the first tree; only Branch mode without a base needs it first. Nothing is drawn before it is in.
   infoLoaded = loadInfo().then(i => {
     document.title = `revue · ${i.name}`;
     $('#repo-name').textContent = i.name;

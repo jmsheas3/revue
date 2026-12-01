@@ -1,9 +1,9 @@
-// Plain folders: a folder outside any git repo, or one opened with --no-git. There is no index or history, so the file
-// listing is a walk of the folder itself, and notes are kept in the user's data directory instead of .git/revue.
+// Plain folders: a folder outside any git repo, or one opened with --no-git. The file listing is a walk of the folder,
+// and notes are kept in the user's data directory instead of .git/revue.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-// Files listed at most, so a server started in a home folder answers at once instead of walking the whole disk.
+// Files listed at most, so a server started in a home folder doesn't walk the whole disk.
 const MAX_FILES: usize = 50_000;
 
 // The cap, which debug builds run with REVUE_TEST=1 take from REVUE_TEST_MAX_FILES so tests can reach it.
@@ -21,11 +21,9 @@ pub struct Walk {
     pub truncated: bool,
 }
 
-// Lists the folder breadth first, so a cap leaves out the deepest files rather than a whole branch of the tree. `.git`
-// folders are listed too, but only once everything else has been: in a repo opened with --no-git, .git/objects would
-// otherwise take up the cap before the user's own files deeper down. Directory symlinks are listed as files and never
-// followed, so the walk stays inside the folder and can't loop. Names that aren't UTF-8 are left out: the page and the
-// API name files by UTF-8 paths, so one could be listed but never opened.
+// Lists the folder breadth first, so a cap leaves out the deepest files. `.git` folders are walked last, so
+// .git/objects can't take up the cap. Directory symlinks are listed as files and never followed, so the walk stays
+// inside the folder and can't loop. Names that aren't UTF-8 are left out, since the API couldn't open them.
 pub fn walk(root: &Path, cap: usize) -> Walk {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
@@ -59,8 +57,8 @@ pub fn walk(root: &Path, cap: usize) -> Walk {
     Walk { files, dirs, truncated }
 }
 
-// Where `revue --notes file` keeps a folder's notes: <data dir>/revue/notes/<sha1 of the root>.json. Nothing is written
-// into the folder itself. None when there is no data directory to use.
+// Where `revue --notes file` keeps a folder's notes: <data dir>/revue/notes/<sha1 of the root>.json, never in the
+// folder itself.
 pub fn notes_file(root: &Path) -> Option<PathBuf> {
     let name = format!("{}.json", crate::discovery::sha1_hex(root.to_string_lossy().as_bytes()));
     Some(data_dir()?.join("revue").join("notes").join(name))

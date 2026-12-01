@@ -1,23 +1,19 @@
-// Images revue shows: PNG, JPEG, GIF, WebP and ICO, and SVG. A repo's images are untrusted, so the server, not the
-// browser, decides what one is: a raster image by its first bytes, never its name, and only in a format whose size in
-// pixels it can read here. A few KB of PNG can claim 100,000 × 100,000 pixels, 40 GB once decoded, so an image over
-// MAX_PIXELS is refused before a browser is ever handed it, and so is one whose size can't be read. SVG (svg) is a
-// document that can hold script, shown only as an image (<img>), where browsers run no script and load no other file,
-// and refused when it would draw over MAX_SVG_ELEMENTS elements, which a few hundred bytes of <use>s can, or when the
-// images it holds as data: URLs, which an image does load, are more than these checks allow of a file, or when it isn't
-// well-formed XML, of which browsers draw nothing (well_formed), with the reason.
+// Images revue shows: PNG, JPEG, GIF, WebP, ICO and SVG. A repo's images are untrusted, so the server decides what one
+// is: a raster image by its first bytes, never its name, and only in a format whose size it can read here. A few KB of
+// PNG can claim 100,000 × 100,000 pixels, so an image over MAX_PIXELS, or whose size can't be read, is refused before
+// a browser is handed it. An SVG can hold script, so it is shown only as an <img>, and refused when it would draw too
+// much (MAX_SVG_ELEMENTS), embeds more than these checks allow, or isn't well-formed XML (see svg).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 // The largest file /api/image serves.
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
-// The most pixels an image may take: 50 million, 200 MB decoded at 4 bytes each (a 48-megapixel photo fits).
+// The most pixels an image may take: 200 MB decoded at 4 bytes each.
 pub const MAX_PIXELS: u64 = 50_000_000;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-// The type of the image `data` starts with, by its signature.
 pub fn mime(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(PNG_SIGNATURE) {
         Some("image/png")
@@ -41,8 +37,8 @@ pub enum Refusal {
     Pixels,  // it would take over MAX_PIXELS
     Header,   // its size can't be read
     Complex,  // an SVG that would draw over MAX_SVG_ELEMENTS elements
-    Embedded, // an SVG whose data: URLs hold images that can't be checked or take over MAX_PIXELS in all (data_url)
-    Malformed(Malformed), // an SVG browsers draw nothing of, since it isn't well-formed XML (well_formed)
+    Embedded, // an SVG whose data: URLs can't be checked or take over MAX_PIXELS in all (data_url)
+    Malformed(Malformed), // an SVG that isn't well-formed XML (well_formed)
 }
 
 impl Refusal {
@@ -58,9 +54,8 @@ impl Refusal {
     }
 }
 
-// What revue makes of an image file: its type, its sizes when the header gives them, and why it isn't shown, if it
-// isn't. `size` is the one it is drawn at, and `pixels` the pixels it stores (turned as it is drawn), which decoding it
-// takes, so MAX_PIXELS limits those (see Size); an SVG isn't decoded into pixels, so it has none.
+// An image file's type, sizes and refusal. `size` is the one it is drawn at, and `pixels` the pixels it stores
+// (turned as it is drawn), which MAX_PIXELS limits; an SVG has none.
 pub struct Image {
     pub mime: &'static str,
     pub size: Option<(u32, u32)>,
@@ -69,15 +64,14 @@ pub struct Image {
 }
 
 impl Image {
-    // The size to tell of it: the one it is drawn at, or for one refused for its pixels, those, which the limit
-    // counted.
+    // The size it is drawn at, or for one refused for its pixels, those.
     pub fn reported_size(&self) -> Option<(u32, u32)> {
         if self.refused == Some(Refusal::Pixels) { self.pixels } else { self.size }
     }
 }
 
-// `data` is the whole file when `len` (its length) is at most MAX_BYTES, otherwise only its start. None when it isn't
-// an image of one of these types.
+// `data` is the whole file when `len` is at most MAX_BYTES, otherwise only its start. None when it isn't a raster
+// image of one of these types.
 pub fn inspect(data: &[u8], len: u64) -> Option<Image> {
     let mime = mime(data)?;
     let unread = |why| Some(Image { mime, size: None, pixels: None, refused: Some(why) });
@@ -85,7 +79,6 @@ pub fn inspect(data: &[u8], len: u64) -> Option<Image> {
         return unread(Refusal::Bytes);
     }
     let Some(Size { pixels, drawn }) = size(mime, data) else { return unread(Refusal::Header) };
-    // Decoding takes its pixels as stored, whatever size it is drawn at.
     let refused = (pixels.0 as u64 * pixels.1 as u64 > MAX_PIXELS).then_some(Refusal::Pixels);
     Some(Image { mime, size: Some(drawn), pixels: Some(pixels), refused })
 }
@@ -93,21 +86,16 @@ pub fn inspect(data: &[u8], len: u64) -> Option<Image> {
 // The largest SVG served: the text limit, since a complex drawing takes time to draw however few its pixels.
 pub const MAX_SVG_BYTES: u64 = 2 * 1024 * 1024;
 
-// The most elements an SVG may draw, each <use> counted as the copy of what it names. Few bytes can draw many: a
-// <use> names a group that holds <use>s of a group that holds <use>s, and so on, so 5 levels of 10 <use>s each, about
-// a kilobyte, draw 100,000 elements, which took browsers 2 to 3 seconds, and 7 levels froze the tab for over 20.
+// The most elements an SVG may draw, each <use> counted as the copy of what it names. Nested <use>s multiply: about
+// a kilobyte can draw 100,000 elements, which takes browsers seconds.
 pub const MAX_SVG_ELEMENTS: u64 = 50_000;
 
 // An SVG: a file named .svg whose text, past a byte order mark, an XML declaration, comments and a doctype, starts
-// with an <svg> element. Its size is the one browsers draw it at, from the root's width, height and viewBox, or with
-// neither width nor height, its viewBox's (svg_size), and unknown otherwise, which is no reason to refuse it: it is
-// drawn at the size it has. A doctype with an internal subset can define entities that expand without end (billion
-// laughs), so such a file isn't one. One that would draw
-// over MAX_SVG_ELEMENTS elements (svg_elements), or whose data: URLs hold more than revue would show (data_url), is
-// refused, and so is one that isn't well-formed XML (well_formed), with no size, since browsers draw nothing of it.
-// The limits on what it draws come first, as the one on its bytes does: a file refused for them is refused for that
-// whether or not it is well formed. `data` is the whole file, or its start when `len` (its length) is over
-// MAX_SVG_BYTES, which is enough to tell it is one to refuse.
+// with an <svg> element. Its size is the one browsers draw it at (svg_size), or unknown, which is no reason to refuse
+// it. A doctype with an internal subset can define entities that expand without end, so such a file isn't one. One
+// that would draw over MAX_SVG_ELEMENTS elements (svg_elements), whose data: URLs hold more than revue would show
+// (data_url), or that isn't well-formed XML (well_formed) is refused; the limits on what it draws come first. `data`
+// is the whole file, or its start when `len` is over MAX_SVG_BYTES.
 pub const SVG: &str = "image/svg+xml";
 pub fn svg(path: &str, data: &[u8], len: u64) -> Option<Image> {
     if !path.to_ascii_lowercase().ends_with(".svg") {
@@ -2264,16 +2252,14 @@ fn is_pubid_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b" \r\n-'()+,./:=?;!*#@$_%".contains(&c)
 }
 
-// An image's width and height: in pixels as stored (`pixels`, though turned as it is drawn), and as it is drawn.
+// An image's width and height as stored (turned as it is drawn), and as it is drawn.
 struct Size {
     pixels: (u32, u32),
     drawn: (u32, u32),
 }
 
 // The size of the whole file `data` of type `mime`, or None when its header can't be read. Where a format's parts can
-// each be larger than the size it states (a GIF's frames, an ICO's icons), the largest of them. A JPEG or a PNG is
-// drawn turned as its EXIF orientation says (see Exif::turns), and a JPEG at the size its EXIF resolution gives (see
-// Exif::density_size).
+// be larger than the size it states (a GIF's frames, an ICO's icons), the largest of them.
 fn size(mime: &str, data: &[u8]) -> Option<Size> {
     let as_stored = |size| Size { pixels: size, drawn: size };
     match mime {
@@ -2286,8 +2272,8 @@ fn size(mime: &str, data: &[u8]) -> Option<Size> {
     }
 }
 
-// The size of an image stored at `stored` whose EXIF is `exif` (the TIFF structure an EXIF block holds): turned as its
-// orientation says, and with `density` (a JPEG), drawn at the size its resolution gives, before it is turned.
+// The size of an image stored at `stored` with EXIF `exif` (a TIFF structure): turned as its orientation says, and
+// with `density` (a JPEG) at the size its resolution gives, before it is turned.
 fn exif_size(stored: (u32, u32), exif: Option<&[u8]>, density: bool) -> Size {
     let exif = exif.map(Exif::read).unwrap_or_default();
     let scaled = if density { exif.density_size(stored) } else { None };
@@ -2318,8 +2304,7 @@ fn nonzero(w: u32, h: u32) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-// The first chunk is IHDR: its length and type, then the width and height, as stored. An APNG's frames lie within that
-// size.
+// The first chunk is IHDR: its length and type, then the width and height. An APNG's frames lie within that size.
 fn png(d: &[u8]) -> Option<(u32, u32)> {
     if d.get(12..16)? != b"IHDR" {
         return None;
@@ -2327,8 +2312,7 @@ fn png(d: &[u8]) -> Option<(u32, u32)> {
     nonzero(be32(d, 16)?, be32(d, 20)?)
 }
 
-// The data of the first eXIf chunk, a TIFF header and its directories, among the chunks after IHDR. Browsers read it
-// only before the image data (IDAT).
+// The data of the first eXIf chunk. Browsers read it only before the image data (IDAT).
 fn png_exif(d: &[u8]) -> Option<&[u8]> {
     let mut i = 8;
     loop {
@@ -2343,15 +2327,14 @@ fn png_exif(d: &[u8]) -> Option<&[u8]> {
     }
 }
 
-// A TIFF structure, as an EXIF block holds one: the byte order (II little endian, MM big), 42, and the offset of the
-// first directory (IFD0) from the start. A directory is a count of 12-byte entries, each a tag, a type, a count and 4
-// bytes that hold a value that fits in them, or else the offset of one that doesn't.
+// A TIFF structure, as an EXIF block holds one: the byte order (II or MM), 42, and the offset of the first directory.
+// A directory is a count of 12-byte entries, each a tag, a type, a count and 4 bytes that hold the value if it fits,
+// else its offset.
 struct Tiff<'a> {
     d: &'a [u8],
     big: bool,
 }
 
-// A directory's entry: its tag, type and count, and the offset of its 4 bytes of value.
 struct Entry {
     tag: u32,
     kind: u32,
@@ -2360,7 +2343,6 @@ struct Entry {
 }
 
 impl<'a> Tiff<'a> {
-    // The structure, and the offset of its first directory.
     fn read(d: &'a [u8]) -> Option<(Tiff<'a>, usize)> {
         let big = match d.get(..2)? {
             b"II" => false,
@@ -2380,18 +2362,17 @@ impl<'a> Tiff<'a> {
     fn u32(&self, at: usize) -> Option<u32> {
         if self.big { be32(self.d, at) } else { le32(self.d, at) }
     }
-    // The RATIONAL whose offset a value's 4 bytes hold, in single precision as Chromium reads it, with a denominator of
-    // 0 read as 0, as it reads one; None when it lies past the end.
+    // The RATIONAL whose offset a value's 4 bytes hold, in single precision and with a denominator of 0 read as 0, as
+    // Chromium reads it.
     fn rational(&self, value: usize) -> Option<f32> {
         let at = self.u32(value)? as usize;
         let (n, d) = (self.u32(at)?, self.u32(at.checked_add(4)?)?);
         Some(if d == 0 { 0.0 } else { n as f32 / d as f32 })
     }
-    // The entries of the directory at `ifd`: as many as its count says, but only those whose 12 bytes all lie in the
-    // structure, as Chromium reads them, so a directory cut short ends at its last whole entry.
+    // The entries of the directory at `ifd`, as many as its count says but only whole ones, as Chromium reads them.
     fn entries(&self, ifd: usize) -> Option<impl Iterator<Item = Entry> + '_> {
         let count = self.u16(ifd)? as usize;
-        // The count could be read, so the entries start within the structure.
+        // The count could be read, so this doesn't underflow.
         let whole = (self.d.len() - ifd - 2) / 12;
         Some((0..count.min(whole)).filter_map(move |n| {
             let at = ifd + 2 + 12 * n;
@@ -2400,14 +2381,11 @@ impl<'a> Tiff<'a> {
     }
 }
 
-// What an image's EXIF says of the way it is drawn, read as Chromium reads it: Orientation (tag 0x112, a SHORT from 1
-// to 8), ResolutionUnit (0x128, a SHORT), XResolution and YResolution (0x11A and 0x11B, each a RATIONAL: the offset of
-// two LONGs, a numerator and a denominator) and PixelXDimension and PixelYDimension (0xA002 and 0xA003, a SHORT or a
-// LONG). Each is one value, and is taken from the first entry for it that has a type and a value it takes and can be
-// read, so an orientation of 9, or one written as a LONG, is passed over for one after it (Firefox stops reading
-// there), while a resolution of 0 is read, and so leaves the image as stored. They are read in the first directory and
-// in the Exif directory, which it points to (tag 0x8769, one LONG offset) and which is read at that entry, so that its
-// tags come before those of the first directory's entries after it.
+// What an image's EXIF says of the way it is drawn, read as Chromium reads it: Orientation, ResolutionUnit,
+// XResolution, YResolution, PixelXDimension and PixelYDimension. Each is taken from the first entry for it with a type
+// and value it takes, so an orientation of 9 is passed over for one after it, while a resolution of 0 is read and
+// leaves the image as stored. The Exif directory (tag 0x8769) is read at its pointer's entry, so its tags come before
+// those of the first directory's later entries.
 #[derive(Default)]
 struct Exif {
     orientation: Option<u32>,
@@ -2418,13 +2396,11 @@ struct Exif {
     height: Option<u32>,
 }
 
-// Chromium gives no side of an image's natural size more than 2^25 - 1 pixels (33,554,431, the most whole pixels its
-// layout units hold), so a density-corrected size larger than that is drawn at that on that side.
+// Chromium gives no side of an image's natural size more than 2^25 - 1 pixels.
 const MAX_SIDE: u32 = (1 << 25) - 1;
 
 impl Exif {
-    // `tiff` is the TIFF structure an EXIF block holds. One that can't be read says nothing, so the image is drawn as
-    // stored, never refused.
+    // EXIF that can't be read says nothing: the image is drawn as stored, never refused.
     fn read(tiff: &[u8]) -> Exif {
         let mut exif = Exif::default();
         if let Some((tiff, ifd)) = Tiff::read(tiff) {
@@ -2433,10 +2409,9 @@ impl Exif {
         exif
     }
 
-    // The tags in the directory at `ifd`, and in the first one's case, in the Exif directory it points to. Chromium
-    // follows only the first such pointer, even one to nothing it can read, and none in the Exif directory, so at most
-    // two directories of at most 65,535 entries each are read. Following each pointer would make the work quadratic
-    // in the block's length, since a pointer may name the directory it is in: a PNG's eXIf can hold 65,534 of them.
+    // The tags in the directory at `ifd`, and in the first one's case, in the Exif directory it points to. Only the
+    // first pointer is followed, as Chromium does, so at most two directories are read: following each would make the
+    // work quadratic, since a pointer may name the directory it is in.
     fn directory(&mut self, tiff: &Tiff, ifd: usize, first: bool) {
         let Some(entries) = tiff.entries(ifd) else { return };
         let mut exif_dir = first;
@@ -2466,24 +2441,19 @@ impl Exif {
         }
     }
 
-    // Browsers draw a JPEG or a PNG turned and flipped as its EXIF orientation says (CSS's image-orientation:
-    // from-image), though not a WebP. Orientations 5 to 8 turn it a quarter turn, so it is drawn with its width and
-    // height swapped; 1 to 4 leave them as stored.
+    // Browsers draw a JPEG or a PNG (not a WebP) as its EXIF orientation says; 5 to 8 are a quarter turn, which swaps
+    // its width and height.
     fn turns(&self) -> bool {
         self.orientation.is_some_and(|o| (5..=8).contains(&o))
     }
 
-    // The size browsers draw a JPEG stored at `(w, h)` at for the resolution its EXIF gives (its density-corrected
-    // size), before it is turned, or None when its tags give none. In inches (ResolutionUnit 2), at a resolution other
-    // than 72 dots per inch, it is drawn at 72 / that of its size, each side rounded, but only when PixelXDimension and
-    // PixelYDimension are that size, so that a resolution alone, which cameras and editors write for print, changes
-    // nothing. A PNG's (eXIf) is left alone, as Chromium leaves it; Firefox applies it too. Nor do browsers apply a
-    // PNG's pHYs or a JPEG's JFIF density. Tags that can't be read, a resolution of 0, or tags that give another size
-    // leave it as stored.
+    // The density-corrected size browsers draw a JPEG stored at `(w, h)` at, before it is turned, or None. In inches
+    // (ResolutionUnit 2) it is drawn at 72 / dpi of its size, each side rounded, but only when PixelXDimension and
+    // PixelYDimension are that size, so a resolution written for print alone changes nothing. A PNG's is left alone,
+    // as Chromium leaves it.
     fn density_size(&self, (w, h): (u32, u32)) -> Option<(u32, u32)> {
         let (x, y, width, height) = (self.x?, self.y?, self.width?, self.height?);
-        // Worked out as Chromium does: in single precision, so that the sizes that round to it are the ones it takes,
-        // and in ints, so that a size past the largest one is the largest, and pixel dimensions past it are none.
+        // As Chromium does: in single precision, and clamped to i32.
         let int = i32::MAX as u64;
         let at = |n: u32, dpi: f32| (((n as u64 * 72) as f32 / dpi).round() as u64).min(int);
         let fits = |n: u32| (1..=int).contains(&(n as u64));
@@ -2493,11 +2463,9 @@ impl Exif {
     }
 }
 
-// Segments up to the frame header (SOF), which holds the height and the width. Each segment before it says how long it
-// is, so the metadata (EXIF, ICC profiles, an embedded thumbnail with a frame header of its own) is skipped whole,
-// except that the first EXIF segment (APP1, whose data is "Exif\0\0" and a TIFF structure) gives the orientation and
-// the resolution (see exif_size). A height of 0 is given later in the scan (DNL), which isn't read, so that image is
-// refused.
+// Segments up to the frame header (SOF), which holds the height and the width. Metadata segments (an embedded
+// thumbnail's frame header included) are skipped whole, except that the first EXIF one (APP1) is kept for exif_size.
+// A height of 0 is given later in the scan (DNL), which isn't read, so that image is refused.
 fn jpeg(d: &[u8]) -> Option<Size> {
     let mut i = 2;
     let mut exif = None;
@@ -2533,7 +2501,7 @@ fn jpeg(d: &[u8]) -> Option<Size> {
 }
 
 // The screen size, and every frame's own: a frame may reach past the screen, and browsers make room for it. A file
-// cut short ends where it is cut, as it does for a browser, but an unknown block is refused.
+// cut short ends where it is cut, but an unknown block is refused.
 fn gif(d: &[u8]) -> Option<(u32, u32)> {
     let (mut w, mut h) = (le16(d, 6)?, le16(d, 8)?);
     let color_table = |flags: u8| if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 };
@@ -2577,8 +2545,7 @@ fn sub_blocks(d: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-// The first chunk: a lossy key frame (VP8), a lossless image (VP8L) or, for the extended format (VP8X: animation,
-// alpha, metadata), the canvas, which every frame lies within.
+// The first chunk: a lossy key frame (VP8), a lossless image (VP8L) or the extended format's canvas (VP8X).
 fn webp(d: &[u8]) -> Option<(u32, u32)> {
     match d.get(12..16)? {
         // The frame tag, the start code, then 14 bits each of width and height (the top two bits are a scale).
@@ -2603,8 +2570,7 @@ fn webp(d: &[u8]) -> Option<(u32, u32)> {
 }
 
 // A directory of icons, each a PNG or a bitmap without its file header. Browsers pick one to draw, so each must fit,
-// and each is as large as the larger of what the directory says and what its own header says (a bitmap's height
-// counts its mask too, so it is halved). The size given is the largest icon's.
+// at the larger of the directory's size and its own header's (a bitmap's height counts its mask, so it is halved).
 fn ico(d: &[u8]) -> Option<(u32, u32)> {
     let count = le16(d, 4)? as usize;
     let mut largest: Option<(u32, u32)> = None;

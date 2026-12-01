@@ -1,5 +1,5 @@
-// revue: a tiny git change viewer. Read-only except for the opt-in branch switch and agent notes (opt-in file
-// storage under .git/revue/). git's own output (diffs, grep) comes from the git CLI; everything else is read in process.
+// revue's HTTP server. Read-only except for the branch switch, agent notes (optionally in .git/revue/) and the index
+// refresh.
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -20,22 +20,17 @@ mod assets {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 }
 
-// The page renders untrusted markdown and can call the write endpoints, so only our own scripts may run (no inline
-// ones) and nothing loads from anywhere else. Styles too come only from our own files: the UI sets styles through the
-// CSSOM, which this allows, never through style attributes. img-src has 'self' rather than nothing because Firefox
-// applies it to its automatic /favicon.ico request and reports a violation on every page load, and data: for the
-// diagrams the page draws (the Mermaid section of app.js): an image, which runs and loads nothing, and opened on its own
-// a document with an opaque origin, where a blob: URL would have this page's. A markdown document can't name one: its
-// <img>s and src attributes are dropped. frame-src 'self' is for the diagram renderer (frame_csp), and also keeps that
-// frame from going anywhere else, where it would be handed the next diagram's text.
+// The page renders untrusted markdown and can call the write endpoints, so only our own scripts and styles may load
+// (no inline ones; the UI sets styles through the CSSOM) and nothing from anywhere else. img-src has 'self' for
+// Firefox's automatic /favicon.ico request, and data: for the Mermaid drawings (an opaque origin when opened on their
+// own, where a blob: URL would have this page's). frame-src 'self' is for the diagram renderer and keeps that frame
+// from navigating anywhere else, where it would be handed the next diagram's text.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; \
 frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-// The diagram renderer, mermaid/frame.html (see public/mermaid/frame.js): a page whose scripts build.rs inlines, since
-// sandbox gives it an opaque origin of its own and so it can load none of this server's files (CORP). Only those
-// scripts may run, by their hashes, so not even an event handler in a drawing that got past mermaid's sanitizing runs.
-// mermaid styles its drawings inline, which is why the page itself doesn't run it. Nothing may load, and only revue's
-// own page may frame it.
+// The diagram renderer, mermaid/frame.html: sandboxed to an opaque origin, so CORP keeps it from loading this
+// server's files and build.rs inlines its scripts. Only those run, by their hashes, so not even an event handler in a
+// drawing that got past mermaid's sanitizing runs. Nothing may load, and only revue's own page may frame it.
 fn frame_csp(hashes: &str) -> String {
     format!(
         "default-src 'none'; script-src {hashes}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; \
@@ -43,9 +38,8 @@ frame-ancestors 'self'; sandbox allow-scripts"
     )
 }
 
-// The binary this process runs. public/ is built into it, so the page always matches the server, but after a
-// rebuild or upgrade the process is older than what is on disk; /api/info and /api/server say so, and unknown /api
-// paths say to restart. The binary counts as changed when its inode, size or mtime do.
+// The binary's inode, size and mtime. After a rebuild or upgrade the process is older than what is on disk;
+// /api/info and /api/server say so, and unknown /api paths say to restart.
 type Stamp = Option<(u64, u64, std::time::SystemTime)>;
 
 fn code_file() -> &'static Option<PathBuf> {
@@ -142,12 +136,12 @@ pub fn check_ref(r: Option<&str>) -> Result<String> {
     }
 }
 
-// hasHead and defaultBase run on nearly every request, so their answers are cached per root. start() forgets them
-// when the watcher fires and after a branch switch; the TTL covers live updates being off.
+// hasHead and defaultBase run on nearly every request, so they are cached per root. start() forgets them when the
+// watcher fires and after a branch switch; the TTL covers live updates being off.
 const REF_CACHE: Duration = Duration::from_secs(3);
 
-// `epoch` moves every time the entry is forgotten or expires, so a value computed from before that (a request that
-// was still working when the repo changed) is returned to its caller but never stored over a newer one.
+// `epoch` moves every time the entry is forgotten or expires, so a value computed from before that is returned to its
+// caller but never stored over a newer one.
 #[derive(Clone)]
 struct RefCache {
     at: Instant,
@@ -214,10 +208,8 @@ pub struct Range {
     pub base: Option<String>,
 }
 
-// The view's refs are resolved here, once, to the commits' full shas (`to`, and `from` in working mode), and everything
-// a request reads goes by those: a ref resolved again later (the file listing, a diff, a blob) could name another commit
-// when one lands while the request runs, and the answer would mix the two (the parent of one commit, the files of the
-// next). A ref that names no commit gets the message the file listing gave for it before.
+// The view's refs are resolved here, once, to full shas, and everything a request reads goes by those: a ref resolved
+// again later could name a commit that landed meanwhile, and the answer would mix the two.
 pub fn resolve_range(root: &Path, q: &Query) -> Result<Range> {
     let mode = q.get_or("mode", "working");
     let commit = |r: &str| repo::commit_sha(root, r).ok_or_else(|| http_error(400, format!("fatal: Not a valid object name {r}")));
@@ -241,9 +233,8 @@ pub fn resolve_range(root: &Path, q: &Query) -> Result<Range> {
     }
 }
 
-// A plain folder has one view, its files on disk: the working tree with nothing to compare it with. The view's
-// parameters are ignored rather than refused, so a page that asks with a mode before /api/info has told it there are
-// none, or an old link to a commit, still gets the folder.
+// A plain folder has one view, its files on disk. The view's parameters are ignored rather than refused, so a page
+// that asks with a mode before /api/info answers, or an old link, still gets the folder.
 fn folder_range() -> Range {
     Range { from: EMPTY_TREE.into(), to: None, base: None }
 }
@@ -272,9 +263,8 @@ fn range_args(r: &Range) -> Vec<String> {
     }
 }
 
-// Every diff runs with these, so its text is the same whatever the user's config says: no external diff tool or
-// color, and the standard a/ b/ prefixes (diff.noprefix or diff.mnemonicPrefix would change the headers that the
-// client parses and that tracked_diffs matches sections by).
+// Every diff runs with these, so its text is the same whatever the user's config says (diff.external, color.ui,
+// diff.noprefix, diff.mnemonicPrefix): the client parses the headers and tracked_diffs matches sections by them.
 const DIFF_FLAGS: [&str; 4] = ["--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
 
 fn list_untracked(root: &Path) -> Result<Vec<String>> {
@@ -283,8 +273,7 @@ fn list_untracked(root: &Path) -> Result<Vec<String>> {
 
 // Status and line counts from one `diff --raw --numstat -z`. Raw records come first, as ":modes shas STATUS\0path\0"
 // or "...R100\0old\0new\0" for renames and copies; numstat records follow, as "add\tdel\tpath\0" or
-// "add\tdel\t\0old\0new\0" for renames. In working mode `untracked` saves listing untracked files again when the
-// caller already does.
+// "add\tdel\t\0old\0new\0" for renames. `untracked` is the untracked list when the caller already has it.
 fn changes(root: &Path, r: &Range, untracked: Option<&[String]>) -> Result<Map<String, Value>> {
     let mut args: Vec<String> = ["diff", "-M", "--raw", "--numstat", "-z", "--no-abbrev"].map(String::from).to_vec();
     args.extend(DIFF_FLAGS.map(String::from));
@@ -348,8 +337,7 @@ fn changes(root: &Path, r: &Range, untracked: Option<&[String]>) -> Result<Map<S
         let (files, lines) = c?;
         for (p, n) in files.into_iter().zip(lines) {
             let v = version(root, r, "?", "", &p);
-            // A binary file has no counts, as git's numstat ("-\t-") gives a tracked one. A text file that wasn't
-            // counted (too large, or unreadable) is still only added, so it keeps del 0.
+            // A binary file has no counts, as git's numstat gives a tracked one; an uncounted text file keeps del 0.
             let (add, del) = match n {
                 Lines::Counted(n) => (json!(n), json!(0)),
                 Lines::Binary => (Value::Null, Value::Null),
@@ -361,10 +349,9 @@ fn changes(root: &Path, r: &Range, untracked: Option<&[String]>) -> Result<Map<S
     Ok(out)
 }
 
-// A short tag that changes whenever a file's diff in this range could: the raw record (both modes, both full blob
-// shas, the status with its score) and the old path, plus, when one side is the working tree, the file's lstat (size,
-// mtime and ctime in ns, inode, mode), since git reports a modified working file's sha as zeros. Untracked files have
-// only the stat, and a nested repo its checked-out commit too. The client compares tags to skip re-fetching diffs that cannot have changed.
+// A short tag that changes whenever a file's diff in this range could: the raw record and the old path, plus the
+// file's lstat when one side is the working tree, since git reports a modified working file's sha as zeros. The client
+// skips re-fetching diffs whose tag didn't move.
 fn version(root: &Path, r: &Range, raw: &str, old: &str, path: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -402,13 +389,11 @@ fn stat_of(m: &std::fs::Metadata) -> Stat {
     }
 }
 
-// Line counts of untracked files. Files are read a few at a time, and a count is reused while the file's size and
-// mtime stay the same, so a refresh only reads what changed.
+// Untracked files counted at once. A count is reused while the file's size and mtime stay the same.
 const UNTRACKED_READS: usize = 16;
 
 // What reading an untracked file found: its lines, that it is binary (git counts none), or no count, for a text file
-// too large to count (over MAX_FILE_BYTES: only its first BINARY_PEEK bytes are read, to tell which it is), or one that
-// is unreadable or not a regular file. A link has lines too: git shows it as the text of its target path.
+// over MAX_FILE_BYTES or one that is unreadable or not a regular file.
 #[derive(Clone, Copy)]
 enum Lines {
     Counted(u64),
@@ -429,8 +414,7 @@ fn line_cache() -> &'static Mutex<HashMap<PathBuf, HashMap<String, LineCount>>> 
     C.get_or_init(Default::default)
 }
 
-// git decides a file is binary by its first 8000 bytes (FIRST_FEW_BYTES in its xdiff-interface.c): binary when they
-// hold a NUL. /api/file and the untracked counts decide it the same way.
+// git calls a file binary when its first 8000 bytes hold a NUL (FIRST_FEW_BYTES in xdiff-interface.c).
 const BINARY_PEEK: usize = 8000;
 
 fn is_binary(buf: &[u8]) -> bool {
@@ -482,12 +466,11 @@ fn untracked_lines(root: &Path, files: &[String]) -> Vec<Lines> {
 }
 
 // One untracked file's lines, and the cache entry to keep for it (`cached` is the last one). None when it can't be
-// counted. A link isn't cached: counting it takes one readlink.
+// counted.
 fn untracked_count(root: &Path, f: &str, cached: Option<&LineCount>) -> Option<(Lines, Option<LineCount>)> {
     let abs = root.join(f);
     if std::fs::symlink_metadata(&abs).ok()?.is_symlink() {
-        // git takes an untracked link as itself: its text is its target path, wherever that leads (or whether it
-        // leads anywhere), and the untracked diff shows just that. So it is counted as that text, never followed.
+        // git shows an untracked link as the text of its target path, so it is counted as that, never followed.
         // Only the folder it is in has to be inside the repo, as for the diff.
         if let Some(dir) = Path::new(f).parent().filter(|d| !d.as_os_str().is_empty()) {
             real_in_repo(root, &dir.to_string_lossy()).ok()??;
@@ -509,7 +492,7 @@ fn untracked_count(root: &Path, f: &str, cached: Option<&LineCount>) -> Option<(
         return Some((c.lines, Some(c.clone())));
     }
     let lines = if st.len() > MAX_FILE_BYTES {
-        // Too large to count, but its start still tells a binary file (a big image, say) from text, as git tells.
+        // Too large to count, but its start still tells a binary file from text.
         if is_binary(&read_start(&real, BINARY_PEEK).ok()?) {
             Lines::Binary
         } else {
@@ -533,13 +516,10 @@ fn read_start(p: &Path, n: usize) -> std::io::Result<Vec<u8>> {
 }
 
 // Files modified in the same second the index was written are "racily clean": git re-reads them on every diff, and
-// git diff never rewrites the index to settle them (after a checkout that can be every file). Refreshing rewrites the
-// stat info only, as `git status` does. It runs at most once per change the watcher reports (`generation`) and at
-// most once a second: its own index write is a change too, and while a file is still racily clean every refresh
-// rewrites the index again, so without the second's pause each refresh would set off the next until the clock moved
-// on. Skipping one costs nothing but speed (the diff re-reads those files). It never runs while index.lock is held:
-// taking the lock then could make the user's own commit or add fail. It exits 1 when files really changed, and may fail on a read-only repo; neither
-// matters here.
+// git diff never rewrites the index to settle them. Refreshing rewrites the stat info only, as `git status` does. It
+// runs at most once per watcher generation and once a second, since its own index write is a change too and would
+// otherwise set off the next refresh. It never runs while index.lock is held, which could make the user's own commit
+// or add fail. Exit 1 (files changed) and a read-only repo don't matter here.
 fn refresh_index(s: &Shared) {
     let generation = s.generation.load(Ordering::SeqCst);
     let mut last = s.refreshed.lock().unwrap();
@@ -585,8 +565,7 @@ fn tree(root: &Path, r: &Range) -> Result<Value> {
     }
     let mut files: Vec<String> = set.into_iter().collect();
     files.sort();
-    // The commit listed (by its full sha), or null for the working tree: History opens at the first commit of its list
-    // with the tree of the branch tip, fetched by the branch's name before the list, and checks that they are the same.
+    // The commit listed, or null for the working tree: History checks it against the first commit of its list.
     Ok(json!({ "files": files, "changes": ch, "commit": r.to }))
 }
 
@@ -611,16 +590,13 @@ fn diff_context(q: &Query) -> String {
 }
 
 // A file's diff, or that there is none to show: an untracked text file over MAX_FILE_BYTES isn't diffed, since its
-// diff is all of it (git would read the whole file and write every line), and neither view shows a file that large
-// (/api/file says tooLarge too). /api/diff answers it with `{diff: null, tooLarge: true, size}`, and /api/diffs gives
-// it `{tooLarge: true, size}` in place of its text. Tracked files are diffed whatever their size, as git diffs them.
+// diff is all of it. Tracked files are diffed whatever their size.
 enum Diff {
     Text(String),
     TooLarge(u64),
 }
 
 impl Diff {
-    // /api/diffs' entry for the file: its text, or why there is none.
     fn into_batch_value(self) -> Value {
         match self {
             Diff::Text(d) => Value::String(d),
@@ -629,11 +605,10 @@ impl Diff {
     }
 }
 
-// `git diff --no-index` reads the path it's given and follows symlinked directories on the way, so an untracked path
-// under a link (linkdir/secret.txt) would show a file outside the repo. A link as the last part is fine (git shows
-// the link itself), and anything that isn't a file, link or directory (a FIFO would block the read) is refused.
-// A file over MAX_FILE_BYTES is told binary or text by its first BINARY_PEEK bytes, as the line counts tell it: a
-// binary one is still diffed (git writes one line saying so), a text one isn't (Diff::TooLarge).
+// `git diff --no-index` follows symlinked directories, so an untracked path under a link (linkdir/secret.txt) would
+// show a file outside the repo. A link as the last part is fine (git shows the link itself), and anything that isn't a
+// file, link or directory (a FIFO would block the read) is refused. Over MAX_FILE_BYTES, a binary file is still
+// diffed (git writes one line saying so), a text one isn't.
 fn untracked_diff(root: &Path, ctx: &str, p: &str) -> Result<Diff> {
     if let Some(dir) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
         if let Ok(None) = real_in_repo(root, &dir.to_string_lossy()) {
@@ -650,7 +625,7 @@ fn untracked_diff(root: &Path, ctx: &str, p: &str) -> Result<Diff> {
         if !(md.is_file() || md.is_dir()) {
             return Err(http_error(400, format!("{p} is not a file")));
         }
-        // A start that can't be read goes on to git, which reports the file as it did before.
+        // A start that can't be read goes on to git, which reports the error.
         if md.len() > MAX_FILE_BYTES && read_start(&root.join(p), BINARY_PEEK).is_ok_and(|s| !is_binary(&s)) {
             return Ok(Diff::TooLarge(md.len()));
         }
@@ -661,9 +636,8 @@ fn untracked_diff(root: &Path, ctx: &str, p: &str) -> Result<Diff> {
     git_allow(root, &args, &[0, 1]).map(Diff::Text)
 }
 
-// A new link's diff, as git writes one: the link itself, its target path as text. `git diff --no-index` writes the
-// same for a link to a file, but follows a link to a directory, fails, and exits with 1 as for any difference, which
-// left that diff empty. The index line abbreviates to 7, git's default.
+// A new link's diff, as git writes one: its target path as text. `git diff --no-index` follows a link to a directory
+// and fails with exit 1, as for any difference. The index line abbreviates to 7, git's default.
 fn new_link_diff(root: &Path, p: &str, target: &Path) -> Result<String> {
     let data = target.as_os_str().as_encoded_bytes();
     let id = repo::blob_id(root, data)?;
@@ -689,9 +663,8 @@ fn new_link_diff(root: &Path, p: &str, target: &Path) -> Result<String> {
     Ok(out)
 }
 
-// git lists a repo nested in the work tree as one untracked entry, `dir/`, and `git diff --no-index` fails on it as on
-// a link to a directory. Once added it is a gitlink, so its diff is the one git shows then: the commit checked out
-// there. One with no commit yet can't be added, and shows only its header.
+// git lists a repo nested in the work tree as one untracked entry, `dir/`, which `git diff --no-index` fails on. Its
+// diff is the gitlink `git add` would record: the commit checked out there, or only the header when it has none.
 fn nested_repo_diff(root: &Path, p: &str) -> Result<String> {
     if let Ok(None) = real_in_repo(root, p) {
         return Err(http_error(400, "path escapes repo"));
@@ -765,8 +738,8 @@ fn quote_header_path(p: &str) -> String {
     out
 }
 
-// Run f over items, `n` at a time. The calling thread is one of the n, so the work still gets done (one at a time)
-// when no other thread can be had.
+// Run f over items, `n` at a time. The calling thread is one of the n, so the work still gets done when no other
+// thread can be had.
 pub(crate) fn pool<T: Sync, R: Send>(items: &[T], n: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::new());
@@ -789,11 +762,9 @@ pub(crate) fn pool<T: Sync, R: Send>(items: &[T], n: usize, f: impl Fn(&T) -> R 
     v.into_iter().map(|(_, r)| r).collect()
 }
 
-// Diffs for many files at once (the overview), each exactly what diff() returns for it: its text, or, for an untracked
-// text file too large to diff, `{tooLarge: true, size}` (Diff). Tracked files share one `git diff` whose output is
-// split at each "diff --git" header and matched to the expected header for the path (a/old b/new). git may pair
-// renames differently when given several paths at once, so a path whose header isn't found while unmatched sections
-// remain falls back to its own diff call.
+// Diffs for many files at once (the overview), each exactly what diff() returns for it. Tracked files share one
+// `git diff` whose output is split at each "diff --git" header and matched to the path's expected header. git may pair
+// renames differently when given several paths, so a path whose header isn't found falls back to its own diff call.
 const MAX_BATCH_DIFFS: usize = 50;
 
 struct BatchFile {
@@ -898,8 +869,8 @@ fn tracked_diffs(root: &Path, r: &Range, ctx: &str, files: &[&BatchFile]) -> Res
     Ok(out)
 }
 
-// A file over MAX_FILE_BYTES is shown by neither view, but its start (`start`) still tells binary from text, as
-// for a small one, so a big image says it is binary rather than too large.
+// A file over MAX_FILE_BYTES is shown by neither view, but its start still tells binary from text, so a big image
+// says it is binary rather than too large.
 fn over_limit(start: &[u8], size: u64) -> Value {
     if is_binary(start) {
         json!({ "binary": true, "size": size })
@@ -908,9 +879,8 @@ fn over_limit(start: &[u8], size: u64) -> Value {
     }
 }
 
-// One side of a file, as /api/file and /api/image find it, before anything of it is read: a working-tree file (its
-// real path and metadata), a blob, no bytes at all (the empty tree's side), or a symlink in the working tree that
-// leads out of the repo, which isn't read.
+// One side of a file, as /api/file and /api/image find it, before anything of it is read. Outside is a working-tree
+// symlink that leads out of the repo, which isn't read.
 enum Found {
     Disk(PathBuf, std::fs::Metadata),
     Blob(gix::ObjectId),
@@ -922,7 +892,6 @@ fn find_side(root: &Path, r: &Range, p: &str, old_side: bool) -> Result<Found> {
     let side = if old_side { Some(r.from.as_str()) } else { r.to.as_deref() };
     match side {
         None => {
-            // realpath fails first when the file is missing
             let real = match real_in_repo(root, p) {
                 Ok(Some(real)) => real,
                 Ok(None) => return Ok(Found::Outside),
@@ -944,8 +913,7 @@ fn find_side(root: &Path, r: &Range, p: &str, old_side: bool) -> Result<Found> {
 }
 
 // One side of a file, as /api/file and /api/image read it: all of it when it is at most `limit` bytes, or else only
-// its first BINARY_PEEK bytes and its size, so a huge file is never loaded just to be turned away. Outside: a symlink
-// in the working tree that leads out of the repo, which isn't read.
+// its first BINARY_PEEK bytes and its size, so a huge file is never loaded just to be turned away.
 enum Side {
     All(Vec<u8>),
     Start(Vec<u8>, u64),
@@ -956,7 +924,6 @@ fn read_found(root: &Path, found: &Found, limit: u64) -> Result<Side> {
     let buf = match found {
         Found::Outside => return Ok(Side::Outside),
         Found::Empty => Vec::new(),
-        // The size is checked before reading.
         Found::Disk(real, md) => {
             if md.len() > limit {
                 return Ok(Side::Start(read_start(real, BINARY_PEEK)?, md.len()));
@@ -989,7 +956,7 @@ fn read_file(root: &Path, r: &Range, path: Option<&str>, old_side: bool) -> Resu
     }
     let v = match read_found(root, &found, MAX_FILE_BYTES)? {
         Side::Outside => json!({ "outside": true }),
-        // An SVG is text, and also an image: its size in bytes goes with it, for the image's caption.
+        // An SVG is text, and also an image: its size in bytes goes with it, for the caption.
         Side::All(buf) if !is_binary(&buf) => {
             let mut v = json!({ "content": String::from_utf8_lossy(&buf) });
             if let Some(image) = svg_image(key.as_ref(), &p, &buf, buf.len() as u64) {
@@ -1011,8 +978,8 @@ fn read_file(root: &Path, r: &Range, path: Option<&str>, old_side: bool) -> Resu
             if image::mime(&start).is_none() {
                 return Ok(v);
             }
-            // An image too large for this view may still be one /api/image shows. Its size is read from the whole of
-            // it, since a GIF's frames anywhere in it count, unless it is too large for that too.
+            // An image too large for this view may still be one /api/image shows. It is read whole, since a GIF's
+            // frames anywhere in it count.
             match read_found(root, &found, image::MAX_BYTES)? {
                 Side::All(buf) => with_image(v, image::inspect(&buf, buf.len() as u64), &buf),
                 Side::Start(start, size) => with_image(v, image::inspect(&start, size), &start),
@@ -1020,21 +987,15 @@ fn read_file(root: &Path, r: &Range, path: Option<&str>, old_side: bool) -> Resu
             }
         }
     };
-    // Only a binary image's answer is kept, shown or refused (see image_cache).
     if let Some(key) = key.filter(|_| v["binary"] == true && v["image"].is_object()) {
         image_cache().lock().unwrap().put(key, v.clone());
     }
     Ok(v)
 }
 
-// /api/file's answer for a binary file, plus, when it is an image (image.rs), what /api/image will make of it: its
-// type, its size in pixels if the header gives it, and either why it won't be shown (`refused`: bytes, pixels, header,
-// or for an SVG, complex when it draws too much, embedded when its data: URLs hold images that aren't shown, and
-// malformed when it isn't well-formed XML, with the `reason` and its `line`, and no size) or the
-// version of its bytes (`v`, /api/image's ETag), which the page puts in the image's address so that a changed image
-// is fetched again even when its size in bytes and pixels stayed the same. `img` is what image.rs made of `data`
-// (image::inspect for a binary file, image::svg for a text one), which is the whole file unless it is refused for its
-// size. A text file that starts like a raster image is shown as the text it is.
+// Adds to `v`, when `img` says the file is an image, what /api/image will make of it: its type, its size in pixels if
+// known, and either why it won't be shown (`refused`, with a malformed SVG's `reason` and `line`) or the version of its
+// bytes (`v`, /api/image's ETag), which the page puts in the image's address so a changed image is fetched again.
 fn with_image(mut v: Value, img: Option<image::Image>, data: &[u8]) -> Value {
     let Some(img) = img else { return v };
     let mut o = json!({ "type": img.mime });
@@ -1064,17 +1025,11 @@ fn image_version(data: &[u8]) -> String {
     format!("{:016x}", h.finish())
 }
 
-// What /api/file said of each image, so that asking again reads nothing: the page asks about every image a markdown
-// preview shows on every live update, and an image's answer takes all of it, up to image::MAX_BYTES, read and hashed
-// for its version. Only a binary image's answer is kept (a binary file image::inspect takes for one, shown or
-// refused); a text file's answer is its text, an SVG's included. An answer is found by a key that changes whenever the
-// bytes could (ImageKey): a blob's id, or a working-tree file's real path and stat (size, mtime and ctime in ns, inode,
-// mode), as the change tags (version) take theirs, since a working file has no id short of reading it. Like those
-// tags, the stat can't see an edit that keeps the size and both times: rewriting the file at the same length within
-// one tick of a coarse file system clock (a few ms). Until the file changes again, /api/file's answer and
-// /api/image's revalidations (304) then describe the bytes from before that edit, though a 200 from /api/image always
-// serves the file as it is. Both kinds of key name the same bytes whichever repo asks (a real path is absolute, a blob
-// id is a hash of its content), so one cache serves every server in the process.
+// What /api/file said of each binary image, so asking again reads nothing: the page asks about every image a markdown
+// preview shows on every live update, and an answer takes reading and hashing up to image::MAX_BYTES. An answer is
+// found by a key that changes whenever the bytes could (ImageKey: a blob's id, or a working-tree file's real path and
+// stat, as `version` takes it). Like those tags, the stat can't see a rewrite at the same length within one tick of a
+// coarse file system clock. Both kinds of key name the same bytes whichever repo asks, so one cache serves every root.
 fn image_cache() -> &'static Mutex<ImageCache> {
     static C: OnceLock<Mutex<ImageCache>> = OnceLock::new();
     C.get_or_init(Default::default)
@@ -1084,19 +1039,15 @@ fn known_image(key: &ImageKey) -> Option<Value> {
     image_cache().lock().unwrap().get(key)
 }
 
-// What image::svg made of each SVG /api/file was asked about: the `image` part of its answer (its type and size, and
-// why it is refused or the version of its bytes), never its text, found by the same keys as image_cache's answers.
-// Reading an SVG takes two passes over up to MAX_SVG_BYTES (svg_elements, then well_formed), and its version a hash of
-// it, which a preview that shows it would otherwise cost on every live update; the version also lets /api/image answer
-// a revalidation with a 304 without reading the file.
+// The `image` part of /api/file's answer for each SVG (never its text), by the same keys as image_cache, so its two
+// passes and its hash run once per version, and /api/image can answer a revalidation without reading the file.
 fn svg_cache() -> &'static Mutex<ImageCache> {
     static C: OnceLock<Mutex<ImageCache>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
-// The `image` part of /api/file's answer for an SVG whose bytes are `data` (see image::svg), from svg_cache, or read
-// and kept there; None for a text file that isn't one. A key names bytes, which another path can hold too, so only a
-// file named as an SVG is looked up: the rest of what image::svg decides comes from the bytes.
+// The `image` part of /api/file's answer for an SVG, from svg_cache or read and kept there; None for a text file that
+// isn't one. A key names bytes, which another path can hold too, so only a file named .svg is looked up.
 fn svg_image(key: Option<&ImageKey>, path: &str, data: &[u8], len: u64) -> Option<Value> {
     if !path.to_ascii_lowercase().ends_with(".svg") {
         return None;
@@ -1125,9 +1076,8 @@ fn image_key(found: &Found) -> Option<ImageKey> {
     }
 }
 
-// The answers are kept in two generations of at most IMAGE_CACHE each: a new one goes into the young one, and when
-// that is full the old one is dropped and the young one takes its place. An answer found in the old one moves back
-// into the young one, so the only answers dropped are those nobody asked for while IMAGE_CACHE others were kept.
+// Two generations of at most IMAGE_CACHE answers each: when the young one is full the old one is dropped and the
+// young one takes its place, and an answer found in the old one moves back to the young one.
 const IMAGE_CACHE: usize = 2048;
 
 #[derive(Default)]
@@ -1154,20 +1104,15 @@ impl ImageCache {
     }
 }
 
-// An image opened on its own (Open image in new tab) is a document of revue's origin. sandbox gives it an opaque
-// origin of its own and runs no script in it, and it may load nothing but this server's images, so not even a file
-// that were a page could reach the API. The two exceptions are for the browsers' own image view: Firefox asks for
-// /favicon.ico (as for the page; see CSP), and Chromium styles the view with inline styles, which can load nothing
-// here. The type it is served as comes from its bytes, and nosniff holds the browser to it.
+// An image opened on its own is a document of revue's origin. sandbox gives it an opaque origin and runs no script,
+// so not even a file that were a page could reach the API. img-src is for Firefox's /favicon.ico request and the
+// inline styles for Chromium's own image view. The type comes from its bytes, and nosniff holds the browser to it.
 const IMAGE_CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox";
 
-// GET /api/image: the bytes of an image (image.rs) on one side of the view, read as /api/file reads that side, but up
-// to image::MAX_BYTES. Anything that isn't an image shown is an error: 415 for a file that isn't one, whose size can't
-// be read, or an SVG that isn't well formed (with why, and where), and 413 for one too large, or an SVG too complex to
-// draw or whose embedded images aren't shown. An SVG is a document: opened on its own rather than in an <img>, it is
-// handed over as a download (attachment) instead of being drawn, on top of the sandbox. A revalidation of an image
-// whose answer /api/file has kept (image_cache, or svg_cache for an SVG) for the file as it is now gets its 304 without
-// the file being read.
+// GET /api/image: the bytes of an image on one side of the view, up to image::MAX_BYTES; 415 for one that isn't an
+// image revue shows (or whose size can't be read, or a malformed SVG), 413 for one too large or too complex. An SVG is
+// a document that can hold script, so it is served as an attachment, on top of the sandbox. A revalidation of an image
+// whose answer /api/file has kept gets its 304 without the file being read.
 fn image_file(root: &Path, r: &Range, path: Option<&str>, old_side: bool, req: &Request) -> Result<Response> {
     let p = check_path(root, path)?;
     let found = find_side(root, r, &p, old_side)?;
@@ -1226,7 +1171,7 @@ fn image_file(root: &Path, r: &Range, path: Option<&str>, old_side: bool, req: &
     Ok(Response::new(200, headers, buf))
 }
 
-// /api/image's headers, but its type, for a 200 and a 304 alike.
+// /api/image's headers but its type, for a 200 and a 304 alike.
 fn image_headers(etag: &str, svg: bool) -> Vec<(&'static str, String)> {
     let mut headers = vec![
         ("cache-control", "no-cache".to_string()),
@@ -1260,7 +1205,6 @@ fn log(root: &Path, q: &Query) -> Result<Value> {
     ))
 }
 
-// A plain folder has no branches or history: `git: false` tells the page to show it as one.
 fn folder_info(root: &Path) -> Value {
     json!({
         "git": false,
@@ -1269,8 +1213,7 @@ fn folder_info(root: &Path) -> Value {
     })
 }
 
-// `branch` is the checked-out branch, or HEAD's short sha when it is detached (`detached` says which), so there is
-// always a name to show. A branch with no commits yet is checked out, not detached.
+// `branch` is the checked-out branch, or HEAD's short sha when it is detached, so there is always a name to show.
 fn info(root: &Path) -> Result<Value> {
     let head = has_head(root);
     let mut branch = repo::head_branch(root).unwrap_or_default();
@@ -1312,8 +1255,8 @@ fn switch_branch(root: &Path, name: Option<&str>) -> Result<()> {
 }
 
 // ---------------------------------------------------------------- agent views and notes
-// A view is what the URL hash holds. Agents send one to /api/navigate; refs and paths are checked and the refs must
-// exist, so a typo fails here instead of in the browser.
+// A view is what the URL hash holds. Agents send one to /api/navigate; refs must exist, so a typo fails here instead of
+// in the browser.
 fn verify_rev(root: &Path, r: &str) -> Result<String> {
     check_ref(Some(r)).ok().and_then(|r| repo::commit_sha(root, &r)).ok_or_else(|| http_error(400, format!("unknown revision: {r}")))
 }
@@ -1355,8 +1298,7 @@ fn check_view(root: &Path, git: bool, v: &Value) -> Result<Value> {
     let mut out = Map::new();
     out.insert("mode".into(), json!(mode));
     out.insert("head".into(), json!("HEAD"));
-    // Read as parseView reads a link's: whether the file has a preview (markdown, an SVG) is the page's to judge, and
-    // without one it falls back as for a link (setFile).
+    // Read as parseView reads a link's: whether the file has a preview is the page's to judge.
     let view = str_of(v.get("view")).filter(|view| ["file", "preview"].contains(view)).unwrap_or("diff");
     out.insert("view".into(), json!(view));
     out.insert("side".into(), json!(if str_of(v.get("side")) == Some("old") { "old" } else { "new" }));
@@ -1407,13 +1349,9 @@ fn check_file_lines(root: &Path, v: &Value, out: &mut Map<String, Value>) -> Res
     Ok(())
 }
 
-// Notes belong to a range, so a note on a commit doesn't show up in the working tree view. Commits are pinned to
-// their sha; branch comparisons follow the branch names as they move.
-// The key a view's notes are filed under, from the view's range as resolve_range resolved it (`r`), so the key, the
-// notes listed and their snippets all come from one resolution of its refs (see notes_view). A commit is filed by its
-// sha. A branch comparison is filed by the names it goes by: `HEAD` is filed under the checked-out branch's name, so a
-// comparison reached as `main...HEAD` (the page resets the head to HEAD after visiting Changes) and as `main...feature`
-// keeps the same notes. A detached HEAD stays `HEAD`.
+// The key a view's notes are filed under, from its range as resolve_range resolved it (`r`). A commit is filed by its
+// sha; a branch comparison by the names it goes by, with `HEAD` filed under the checked-out branch's name, so
+// `main...HEAD` and `main...feature` share notes. A detached HEAD stays `HEAD`.
 fn range_key(root: &Path, q: &Query, r: &Result<Range>) -> Result<String> {
     let named = |r: String| if r == "HEAD" { repo::head_branch(root).unwrap_or(r) } else { r };
     match q.get_or("mode", "working") {
@@ -1434,8 +1372,7 @@ fn range_key(root: &Path, q: &Query, r: &Result<Range>) -> Result<String> {
 }
 
 // A view as its notes see it: its range, for the snippets, and the key its notes are filed under, from one resolution
-// of its refs. Each request about notes resolves its view once, here (it used to resolve a commit's ref for the key,
-// again for the snippets, and once more for the summary of the other views' notes).
+// of its refs. Each request about notes resolves its view once, here.
 pub struct NotesView {
     range: Result<Range>,
     key: Result<String>,
@@ -1482,8 +1419,8 @@ fn snippet_of(content: &str, file: &str, line: i64, end: Option<i64>) -> Result<
 const MAX_NOTES: usize = 200;
 const MAX_NOTE_TEXT: usize = 4000;
 
-// Notes live in memory, or with storage "file" in .git/revue/notes.json (per worktree), or for a plain folder in the
-// user's data directory (folder::notes_file), so nothing is written into the folder.
+// Notes live in memory, or with storage "file" in .git/revue/notes.json (per worktree), or for a plain folder in
+// folder::notes_file.
 pub struct Notes {
     root: PathBuf,
     git: bool,
@@ -1566,8 +1503,8 @@ impl Notes {
         let key = view.map(|v| v.key.clone()).transpose()?;
         let picked: Vec<Value> =
             self.list.lock().unwrap().iter().filter(|n| key.as_deref().is_none_or(|k| n["key"].as_str() == Some(k))).cloned().collect();
-        // Stale = the annotated lines changed since the note was added. Only checkable for the current range. The range
-        // is resolved once and each file read once per side, however many notes it has.
+        // Stale = the annotated lines changed since the note was added. Only checkable for the current range. Each file
+        // is read once per side, however many notes it has.
         let working = view.is_none().then(|| view_range(&self.root, self.git, &Query::parse("mode=working")));
         let range = view.map_or_else(|| working.as_ref().unwrap(), |v| &v.range);
         let mut texts: HashMap<(String, String), Result<String>> = HashMap::new();
@@ -1589,8 +1526,8 @@ impl Notes {
         Ok(out)
     }
 
-    // Notes in views other than `key`, one entry per view: how many, the view itself (as /api/navigate takes it) and its
-    // first note in file and line order, so the page can say "N notes in other views" and open them.
+    // Notes in views other than `key`, one entry per view: how many, the view (as /api/navigate takes it) and its first
+    // note in file and line order.
     fn others(&self, key: &str) -> Vec<Value> {
         let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
         for n in self.list.lock().unwrap().iter() {
@@ -1682,13 +1619,8 @@ impl Notes {
 }
 
 // ---------------------------------------------------------------- test hooks
-// With REVUE_TEST=1, GET /api/debug reports watched directories, file reads (each file's path and the bytes read of
-// it) and whether the watcher has changes it hasn't sent yet (`unsent`), GET /api/debug?watchError=msg fails the
-// watcher, ?failSpawns=n makes the next n threads fail to start (git::spawn), ?mark=n sends `: mark n` to every open
-// event stream (Server::events in the tests waits on the two), and REVUE_CODE_FILE stands in for the binary in the
-// staleness check, so the tests can check internals.
-// Debug builds only (what `cargo test` runs): in a release build this is constant false, so the hooks never run and
-// /api/debug is an unknown endpoint, whatever the environment says.
+// With REVUE_TEST=1, GET /api/debug and REVUE_CODE_FILE let the tests check internals (see CLAUDE.md). Debug builds
+// only: in a release build this is constant false, whatever the environment says.
 fn test_mode() -> bool {
     if !cfg!(debug_assertions) {
         return false;
@@ -1720,8 +1652,8 @@ pub struct Options {
     pub git: bool,
 }
 
-// An open tab. Its own thread writes its messages, fed through a short queue, so a tab that stops reading only ever
-// blocks that thread (up to the 5 s write timeout), never a broadcast or another tab.
+// An open tab. Its own thread writes its messages, fed through a short queue, so a tab that stops reading only blocks
+// that thread, never a broadcast or another tab.
 struct Client {
     stream: TcpStream,
     queue: std::sync::mpsc::SyncSender<Arc<Vec<u8>>>,
@@ -1769,8 +1701,8 @@ struct Shared {
     // Bumped whenever the repo may have changed (watcher events, a branch switch); see remember().
     generation: AtomicU64,
     remembered: Mutex<HashMap<String, Remembered>>,
-    // The generation the index was last refreshed at; see refresh_index().
-    refreshed: Mutex<Option<(u64, Instant)>>, // generation and time of the last index refresh
+    // The generation and time of the last index refresh; see refresh_index().
+    refreshed: Mutex<Option<(u64, Instant)>>,
 }
 
 pub struct Server {
@@ -1807,7 +1739,7 @@ impl Server {
 impl Shared {
     // Server-sent events, fanned out to all open tabs.
     fn send(&self, msg: &str) {
-        // Only queues: no socket write happens under the lock (see Client).
+        // Only queues: no socket write happens under the lock.
         let chunk = Arc::new(http::sse_chunk(msg));
         let mut clients = self.clients.lock().unwrap();
         clients.retain(|_, c| {
@@ -1883,17 +1815,16 @@ pub fn start(root: &Path, opts: Options) -> std::io::Result<Server> {
                 continue;
             };
             let s = accept.clone();
-            // With no thread to be had, this one connection is closed unanswered (a write could block this loop) and
-            // the next gets its own try. Closed rather than answered 503 in any case: an EventSource reconnects after
-            // a dropped connection but gives up for good on a 503.
+            // With no thread, the connection is closed unanswered rather than given a 503: an EventSource reconnects
+            // after a dropped connection but gives up for good on a 503, and a write could block this loop.
             if let Err(e) = spawn(move || serve_conn(&s, stream)) {
                 eprintln!("revue: dropped a connection: could not start a thread for it: {e}");
             }
         }
     })?;
 
-    // Registered as soon as it answers, before the watcher walks the tree (which takes a while in a big repo): the MCP
-    // server waits only a few seconds for a detached server to show up here.
+    // Registered before the watcher walks the tree: the MCP server waits only a few seconds for a detached server to
+    // show up here.
     let entry = Entry {
         root: root.to_string_lossy().into_owned(),
         port,
@@ -1906,8 +1837,8 @@ pub fn start(root: &Path, opts: Options) -> std::io::Result<Server> {
     discovery::write(entry.clone());
     *shared.entry.lock().unwrap() = Some(entry);
 
-    // Watchers and timers are only created once listening succeeded, so a failed listen (port in use) leaves nothing behind.
-    // A timer that can't get a thread fails the start, and closing leaves nothing behind either.
+    // Watchers and timers are only created once listening succeeded, so a failed listen leaves nothing behind. A timer
+    // that can't get a thread fails the start.
     let server = Server { shared: shared.clone() };
     let timers = (|| {
         every(&shared, Duration::from_secs(25), |s| s.send(": ping\n\n"))?;
@@ -1928,8 +1859,7 @@ pub fn start(root: &Path, opts: Options) -> std::io::Result<Server> {
         server.close();
         return Err(e);
     }
-    // A plain folder's watcher watches the folders the listing reaches: all of them, or once the listing is cut short,
-    // only those it reached then (see watcher::Scope).
+    // A plain folder's watcher watches only the folders the listing reached.
     let scope = if opts.git {
         watcher::Scope::Repo
     } else {
@@ -2006,8 +1936,7 @@ fn serve_conn(s: &Arc<Shared>, stream: TcpStream) {
             Reply::Sse { nav } => {
                 let Ok(clone) = w.try_clone() else { break };
                 let _ = clone.set_write_timeout(Some(Duration::from_secs(5)));
-                // Without a writer thread the connection is closed unanswered, which EventSource retries (a 503
-                // would make it give up for good).
+                // Without a writer thread the connection is closed unanswered, which EventSource retries.
                 let Ok(client) = Client::new(clone, nav) else { break };
                 if http::write_sse_head(&mut w).is_err() || w.write_all(&http::sse_chunk(": hi\n\n")).is_err() {
                     break;
@@ -2035,13 +1964,10 @@ enum Reply {
     Sse { nav: bool },
 }
 
-// Answers for /api/tree and /api/info, reused until the repo may have changed. An answer stays valid while the
-// version it was computed at is current: `generation` (bumped by every watcher event and by /api/switch) together
-// with the watcher's count of changes, which moves as soon as a file changes rather than after the 250 ms debounce,
-// so a request right after an edit (an agent's, say) never gets the answer from before it. The watcher can't see
-// everything: when it has failed, or in a linked worktree or submodule (where .git is a file and the git directory
-// isn't watched, so a commit there touches nothing it watches), answers expire after the ref cache's TTL instead.
-// Errors are never remembered.
+// Answers for /api/tree and /api/info, reused while the version they were computed at is current: `generation`
+// (bumped by every watcher event and by /api/switch) together with the watcher's count of changes, which moves as soon
+// as a file changes rather than after the debounce, so a request right after an edit never gets the answer from before
+// it. Where the watcher can't see every change, answers expire after REF_CACHE instead. Errors are never remembered.
 const MAX_REMEMBERED: usize = 64;
 
 struct Remembered {
@@ -2106,17 +2032,15 @@ fn json_body(req: &Request) -> Result<Value> {
 
 fn handle(s: &Arc<Shared>, req: &Request) -> Reply {
     // Only answer requests addressed to us by a local name. A rebound DNS name (evil.example -> 127.0.0.1) would
-    // otherwise let any website read the repo through this server.
+    // otherwise let any website read the repo through this server. Keep this first.
     let host = req.header("host").unwrap_or("");
     if host != format!("127.0.0.1:{}", s.port) && host != format!("localhost:{}", s.port) {
         return forbidden();
     }
-    // Any page, on any site, can make the browser send requests here. The browser keeps the answers from it, but the
-    // server would still do the work: read files, refresh the index, open an event stream, take the time it takes. So
-    // the API answers only requests the browser says came from revue's own page (Sec-Fetch-Site same-origin) or from
-    // no page (none: a typed address or a bookmark), and those without the header (curl, revue mcp). Every server on
-    // 127.0.0.1 is the same site, so same-site is refused too. The page's own files are served whatever sent the
-    // request, so a link to revue opens it from anywhere.
+    // Any page can make the browser send requests here. The browser keeps the answers from it, but the server would
+    // still do the work (read files, refresh the index, open an event stream). So the API answers only Sec-Fetch-Site
+    // same-origin or none (a typed address), and requests without the header (curl, revue mcp). Every server on
+    // 127.0.0.1 is the same site, so same-site is refused too. Static files are served to anyone, so a link opens revue.
     let ours = |v: &str| v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("none");
     if req.path.starts_with("/api/") && !req.header("sec-fetch-site").is_none_or(ours) {
         return Reply::Res(Response::json(403, &json!({ "error": "cross-site request refused" })));
@@ -2125,8 +2049,8 @@ fn handle(s: &Arc<Shared>, req: &Request) -> Reply {
     match route(s, req) {
         Ok(r) => r,
         Err(Error { status, message }) => {
-            // Bad input carries a 4xx status; anything else is our fault. Log it to stderr (stdout is the protocol
-            // channel when running under `revue mcp`). That includes a 503 for a thread the OS refused.
+            // Bad input carries a 4xx status; anything else is logged, to stderr (stdout is the protocol channel under
+            // `revue mcp`).
             if status >= 500 {
                 eprintln!("revue: {} {}: {}", req.method, req.target, message);
             }
@@ -2144,8 +2068,7 @@ fn route(s: &Arc<Shared>, req: &Request) -> Result<Reply> {
     match req.path.as_str() {
         "/api/info" => {
             let body = remember(s, "info".into(), || if s.git { info(root) } else { Ok(folder_info(root)) })?;
-            // `stale` is about this process, not the repo, so it stays live: appended as the last key, exactly where
-            // setting it on the object would put it.
+            // `stale` is about this process, not the repo, so it is added live, as the last key.
             let body = format!("{},\"stale\":{}}}", &body[..body.len() - 1], stale());
             Ok(Reply::Res(Response::new(200, vec![("content-type", "application/json".into())], body)))
         }
@@ -2155,10 +2078,8 @@ fn route(s: &Arc<Shared>, req: &Request) -> Result<Reply> {
         }
         "/api/diff" | "/api/diffs" | "/api/log" if !s.git => Err(not_a_repo(root)),
         "/api/tree" => {
-            // The range is resolved first, and the answer is remembered by the commits it lists as well as by the view:
-            // a branch that has moved is another tree at once, even where the watcher can't tell (then answers last 3 s,
-            // and History, which looks the branch's latest commit up anew on r, showed its title over the files of the
-            // commit before).
+            // Remembered by the commits the range resolved to as well as by the view, so a branch that has moved is
+            // another answer at once, even where the watcher can't tell.
             let r = resolve_range(root, q)?;
             let key = format!("{}\0{}\0{}", view_key("tree", q), r.from, r.to.as_deref().unwrap_or(""));
             let body = remember(s, key, || {
@@ -2221,8 +2142,7 @@ fn route(s: &Arc<Shared>, req: &Request) -> Result<Reply> {
             json_ok(json!({ "ok": true }))
         }
         "/api/navigate" => {
-            // Tell open tabs to show a view. The response says how many tabs can follow it, so the caller knows
-            // whether to open a browser instead.
+            // The response says how many tabs can follow it, so the caller knows whether to open a browser instead.
             if !allow_write() {
                 return Ok(forbidden());
             }
@@ -2239,8 +2159,7 @@ fn route(s: &Arc<Shared>, req: &Request) -> Result<Reply> {
                     out["others"] = json!(s.notes.others(&key));
                     out["key"] = json!(key);
                 } else {
-                    // Seen from no view, every view's notes are another view's: the page shows this summary where it
-                    // has no range of its own (Branch mode with no base to compare with, History with no commits).
+                    // Seen from no view, every view's notes are another view's, for a page view with no range.
                     out["others"] = json!(s.notes.others(""));
                 }
                 return json_ok(out);
@@ -2289,9 +2208,8 @@ fn route(s: &Arc<Shared>, req: &Request) -> Result<Reply> {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let unsent = s.watcher.lock().unwrap().as_ref().is_some_and(|w| w.unsent());
-            // After that look, so a stream that gets the mark has got every change message sent before it: with
-            // unsent false, that is every message for the changes made so far. Answered without the read log, which
-            // it leaves alone.
+            // After that look, so a stream that gets the mark with unsent false has every message for the changes
+            // made so far. The read log is left alone.
             if let Some(mark) = q.get("mark") {
                 let mark: u64 = mark.parse().map_err(|_| http_error(400, "mark must be a number"))?;
                 s.send(&format!(": mark {mark}\n\n"));
@@ -2366,7 +2284,6 @@ pub fn open_browser(url: &str) {
         .stderr(std::process::Stdio::null())
         .spawn();
     if let Ok(mut c) = child {
-        // Only reaps it; without a thread the opener stays a zombie until we exit.
         let _ = spawn(move || {
             let _ = c.wait();
         });
@@ -2393,8 +2310,7 @@ mod tests {
         assert!(!now, "the stale answer replaced the fresh one");
     }
 
-    // A throwaway repo for the tests below, with git isolated from the user's config and environment as the integration
-    // tests' fixtures do it.
+    // A throwaway repo, with git isolated from the user's config and environment as in tests/common.
     fn scratch_repo(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("revue-range-{tag}-{}-{}", std::process::id(), crate::discovery::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2421,9 +2337,8 @@ mod tests {
         run_git(root, &["rev-parse", "HEAD"])
     }
 
-    // gix decodes an index with extensions on as many threads as index.threads allows (all cores by default), and
-    // panics when one can't start; revue reads it on one, whatever the repo says. An index with the end-of-entries
-    // extension (which git writes for these settings) still lists the same files.
+    // gix would decode an index with extensions on several threads and panic when one can't start; revue reads it on
+    // one, whatever the repo says.
     #[test]
     fn the_index_is_read_on_one_thread_whatever_the_repo_config_says() {
         let root = scratch_repo("index-threads");
@@ -2442,10 +2357,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // A range names its commits by sha, resolved once: whatever reads it later (the file listing, a diff) reads the
-    // commits it was resolved to, even when the ref has moved since. Named by the ref instead, the listing resolved it
-    // again and could read the next commit under the first one's parent. (The race itself, a commit landing between two
-    // reads of one request, can't be timed from outside the request; this pins what makes it impossible.)
+    // A range names its commits by sha, resolved once: whatever reads it later reads the commits it was resolved to,
+    // even when the ref has moved since. (The race itself can't be timed from outside a request; this pins what makes
+    // it impossible.)
     #[test]
     fn a_range_is_resolved_once_to_shas_that_a_moved_ref_does_not_change() {
         let root = scratch_repo("once");
@@ -2468,10 +2382,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // A request about notes resolves its view once (notes_view): the key its notes are filed under, the notes listed and
-    // their snippets all come from that one resolution. Resolved before main moves, the view still lists the note left on
-    // the commit main named then, with its snippet checked against that commit (not stale); the key, resolved again,
-    // would have named the new commit and listed none, while the snippets were read from yet another resolution.
+    // Resolved before main moves, a notes view still lists the note left on the commit main named then, with its
+    // snippet checked against that commit (not stale).
     #[test]
     fn a_notes_view_gives_its_key_notes_and_snippets_from_one_resolution() {
         let root = scratch_repo("notes");
