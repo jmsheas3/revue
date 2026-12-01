@@ -1457,16 +1457,15 @@ function imageRefusal({ info, size }) {
   if (info.refused === 'complex') return 'Image too complex to draw (over 50,000 elements, counting the copies its <use>s draw)';
   // An SVG that holds images of its own as data: URLs, which an <img> loads, past what the server checks of a file.
   if (info.refused === 'embedded') return "Image not shown: it embeds an image revue can't check, or images of over 50 million pixels in all";
-  // An SVG that isn't well-formed XML, of which browsers draw nothing: the first error, and its line.
-  if (info.refused === 'malformed') return `Not a well-formed SVG: ${info.reason} (line ${info.line})`;
   return `Image not shown: its size can't be read (${fmtBytes(size)})`;
 }
 
 // The server's size is its best guess of the browser's, which keeps the image's place while it loads. Browsers don't
 // all agree (Firefox scales a PNG by its EXIF resolution), so once loaded the browser's size wins: a load handler
-// calling fix(img, width, height) when it differs, or null. An SVG keeps the server's size, since browsers report a
-// default (300 × 150, or a square) for one with only a viewBox.
-const naturalSize = (info, fix) => info.width && info.type !== 'image/svg+xml' ? (e) => {
+// calling fix(img, width, height) when it differs, or null. An SVG keeps the server's size when it has one, since
+// browsers report a default (300 × 150, or a square) for one with only a viewBox; without one, the browser's is the
+// size it is drawn at.
+const naturalSize = (info, fix) => info.type !== 'image/svg+xml' || !info.width ? (e) => {
   const img = e.currentTarget, w = img.naturalWidth, ht = img.naturalHeight;
   if (w && ht && (w !== info.width || ht !== info.height)) fix(img, w, ht);
 } : null;
@@ -1820,8 +1819,7 @@ function mdMedia(media) {
 }
 
 // Looks up the images doc names on the side and range it was read with, and puts them in place. Resolves to [path,
-// version or why refused, or null] per file, for renderFile to compare; why in full, since a malformed SVG's error
-// moves as it is edited.
+// version or why refused, or null] per file, for renderFile to compare.
 async function previewImages(doc, at) {
   const refs = doc._imageRefs || [];
   const files = new Map();

@@ -994,7 +994,7 @@ fn read_file(root: &Path, r: &Range, path: Option<&str>, old_side: bool) -> Resu
 }
 
 // Adds to `v`, when `img` says the file is an image, what /api/image will make of it: its type, its size in pixels if
-// known, and either why it won't be shown (`refused`, with a malformed SVG's `reason` and `line`) or the version of its
+// known, and either why it won't be shown (`refused`) or the version of its
 // bytes (`v`, /api/image's ETag), which the page puts in the image's address so a changed image is fetched again.
 fn with_image(mut v: Value, img: Option<image::Image>, data: &[u8]) -> Value {
     let Some(img) = img else { return v };
@@ -1004,13 +1004,7 @@ fn with_image(mut v: Value, img: Option<image::Image>, data: &[u8]) -> Value {
         o["height"] = json!(h);
     }
     match img.refused {
-        Some(why) => {
-            o["refused"] = json!(why.name());
-            if let image::Refusal::Malformed(m) = why {
-                o["reason"] = json!(m.reason);
-                o["line"] = json!(m.line);
-            }
-        }
+        Some(why) => o["refused"] = json!(why.name()),
         None => o["v"] = json!(image_version(data)),
     }
     v["image"] = o;
@@ -1110,7 +1104,7 @@ impl ImageCache {
 const IMAGE_CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox";
 
 // GET /api/image: the bytes of an image on one side of the view, up to image::MAX_BYTES; 415 for one that isn't an
-// image revue shows (or whose size can't be read, or a malformed SVG), 413 for one too large or too complex. An SVG is
+// image revue shows (or whose size can't be read), 413 for one too large or too complex. An SVG is
 // a document that can hold script, so it is served as an attachment, on top of the sandbox. A revalidation of an image
 // whose answer /api/file has kept gets its 304 without the file being read.
 fn image_file(root: &Path, r: &Range, path: Option<&str>, old_side: bool, req: &Request) -> Result<Response> {
@@ -1153,9 +1147,6 @@ fn image_file(root: &Path, r: &Range, path: Option<&str>, old_side: bool, req: &
         (Some(image::Refusal::Embedded), _) => {
             let most = image::MAX_PIXELS / 1_000_000;
             return Err(http_error(413, format!("{p} embeds an image revue can't check, or images of over {most} million pixels in all")));
-        }
-        (Some(image::Refusal::Malformed(m)), _) => {
-            return Err(http_error(415, format!("{p} is not a well-formed SVG: {} (line {})", m.reason, m.line)));
         }
         (Some(_), _) => {
             let most = if img.mime == image::SVG { image::MAX_SVG_BYTES } else { image::MAX_BYTES };

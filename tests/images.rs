@@ -722,42 +722,39 @@ fn svg_sizes(dir: &TempDir, s: &Server, cases: &[SvgCase]) {
     }
 }
 
-// An SVG's size is the one an <img> draws it at with no size of its own, where Chromium 156 and Firefox 157 gave the
-// same naturalWidth and naturalHeight: from the root's width and height in any unit whose size is known, or one of
-// them and the viewBox's proportions. Where browsers make a size up (300 × 150, or 150 or 300 square), it is the
-// viewBox's, or none; where the two differ, where the size depends on what the server can't know (the browser's fonts,
-// its viewport), or is 0, it is none, and the browser draws it at its own.
+// An SVG's size comes from the root's width and height in px or another absolute unit, or one of them and the viewBox's
+// proportions, or with neither the viewBox's (where browsers make up 300 × 150). Anything else (em, a unit of the font
+// or the viewport, a function, a comment, junk, a negative or 0 side) leaves it unknown, and the browser draws it at its
+// own. Styles and animations aren't read.
 #[test]
 fn an_svgs_size_is_the_one_browsers_draw_it_at() {
     let (dir, s) = repo();
     let max = 33_554_428; // Chromium's largest
     let cases = [
-        // Units, in any case, a viewBox making no difference; em and rem are of the default font size, 16px.
+        // Units, in any case, a viewBox making no difference.
         ("px", svg("width=\"40px\" height=\"20\"", ""), Some((40, 20))),
         ("points", svg("width=\"30pt\" height=\"1.5pc\"", ""), Some((40, 24))),
         ("inches", svg("width=\"1in\" height=\"2.54cm\"", ""), Some((96, 96))),
         ("metric", svg("width=\"25.4mm\" height=\"101.6Q\"", ""), Some((96, 96))),
         ("case", svg("width=\"1IN\" height=\"0.5In\"", ""), Some((96, 48))),
-        ("em", svg("width=\"10em\" height=\"5rem\" viewBox=\"0 0 100 50\"", ""), Some((160, 80))),
-        ("icon", svg("width=\"1em\" height=\"1em\" viewBox=\"0 0 24 24\"", ""), Some((16, 16))),
-        // Numbers as CSS writes them, between spaces, rounded as naturalWidth rounds them.
+        // Numbers as CSS writes them, between spaces, rounded.
         ("numbers", svg("width=\" 4e1 \" height=\"+.25E2px\"", ""), Some((40, 25))),
         ("rounded", svg("width=\"40.5\" height=\"10mm\"", ""), Some((41, 38))),
         ("half", svg("width=\"0.5\" height=\"0.5\"", ""), Some((1, 1))),
         ("long", svg(&format!("width=\"40{}\" height=\"20\"", " ".repeat(64 * 1024)), ""), Some((40, 20))),
-        // Comments and escapes: Chromium reads them as CSS does, Firefox ignores such a width.
+        // Comments, escapes and anything else that isn't a number with a unit.
         ("comment", svg("width=\"/*a*/40/*b*/\" height=\"20\"", ""), None),
         ("escape", svg("width=\"40p\\78\" height=\"20\"", ""), None),
         ("split", svg("width=\"40/*a*/px\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
-        // One of them and the viewBox's proportions; a percentage, auto or no length at all is as good as missing.
+        // One of them and the viewBox's proportions; a percentage or auto is as good as missing.
         ("width", svg("width=\"40\" viewBox=\"0 0 100 50\"", ""), Some((40, 20))),
         ("height", svg("height=\"1in\" viewBox=\"0,0,30,10\"", ""), Some((288, 96))),
         ("third", svg("width=\"40\" viewBox=\"0 0 30 10\"", ""), Some((40, 13))),
         ("percent", svg("width=\"50%\" height=\"20\" viewBox=\"0 0 100 50\"", ""), Some((40, 20))),
         ("auto", svg("width=\"auto\" height=\"20\" viewBox=\"0 0 100 50\"", ""), Some((40, 20))),
-        ("junk", svg("width=\"40 px\" height=\"20\" viewBox=\"0 0 100 50\"", ""), Some((40, 20))),
-        ("unit", svg("width=\"40deg\" height=\"20\" viewBox=\"0 0 100 50\"", ""), Some((40, 20))),
-        ("important", svg("width=\"40 !important\" height=\"20\" viewBox=\"0 0 100 50\"", ""), Some((40, 20))),
+        ("junk", svg("width=\"40 px\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
+        ("unit", svg("width=\"40deg\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
+        ("important", svg("width=\"40 !important\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
         // Without a valid viewBox the other is a default (300 wide or 150 tall). Numbers apart by nothing are two in
         // Chromium, and in Firefox an error.
         ("alone", svg("width=\"40\"", ""), None),
@@ -766,32 +763,23 @@ fn an_svgs_size_is_the_one_browsers_draw_it_at() {
         ("unspaced", svg("width=\"40\" viewBox=\"-10-10 100 50\"", ""), None),
         // Neither: the viewBox's.
         ("neither", svg("width=\"auto\" height=\"100%\" viewBox=\"0 0 100 50\"", ""), Some((100, 50))),
-        // CSS widths and heights change nothing; zoom does in Firefox, from the style attribute or a style sheet.
+        // CSS widths and heights change nothing.
         ("css", svg("width=\"40\" height=\"20\" style=\"width: 50px\"", "<style>svg { height: 30px }</style>"), Some((40, 20))),
-        ("zoom-attribute", svg("width=\"40\" height=\"20\" zoom=\"2\"", ""), Some((40, 20))),
-        ("zoom", svg("width=\"40\" height=\"20\" style=\"zoom: 2\"", ""), None),
-        ("zoom-sheet", svg("width=\"40\" height=\"20\"", "<style>* { ZOOM: 2 }</style>"), None),
-        // Units of the font (which differ by browser), the viewport (0) or a container, and functions (see the math
-        // ones below), are unknown.
+        // Units of the font, the viewport or a container, and functions (see the math ones below), are unknown.
+        ("em", svg("width=\"10em\" height=\"5rem\" viewBox=\"0 0 100 50\"", ""), None),
         ("ex", svg("width=\"10ex\" height=\"5ex\" viewBox=\"0 0 100 50\"", ""), None),
         ("ch", svg("width=\"10ch\" viewBox=\"0 0 100 50\"", ""), None),
         ("viewport", svg("width=\"10vw\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
         ("round", svg("width=\"round(41px, 2px)\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
         ("var", svg("width=\"var(--w) 1px\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
-        // So are em and rem when a style sheet may set the root's font size.
-        ("sheet", svg("width=\"1em\" height=\"1em\"", "<defs><style>svg { font-size: 20px }</style></defs>"), None),
-        ("prefixed", svg("xmlns:s=\"http://www.w3.org/2000/svg\" width=\"1rem\" height=\"1rem\"", "<s:style>svg { font-size: 20px }</s:style>"), None),
-        ("linked", format!("<?xml-stylesheet href=\"data:text/css,svg%7Bfont-size:20px%7D\"?>\n{}", svg("width=\"1em\" height=\"1em\"", "")), None),
-        ("commented", svg("width=\"1em\" height=\"1em\"", "<!-- <style>svg { font-size: 20px }</style> -->"), Some((16, 16))),
         ("absolute", svg("width=\"40\" height=\"1in\" font-size=\"20\"", "<style>svg { font-size: 20px }</style>"), Some((40, 96))),
-        // 0, a side of 0 once rounded, or a negative one, which Chromium takes for 0 and Firefox ignores.
+        // 0, a side of 0 once rounded, or a negative one.
         ("zero", svg("width=\"0\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
         ("small", svg("width=\"0.4\" height=\"20\"", ""), None),
         ("flat", svg("width=\"499\" viewBox=\"0 0 1000 1\"", ""), None),
         ("negative", svg("width=\"-40\" height=\"20\" viewBox=\"0 0 100 50\"", ""), None),
-        // Huge: in single precision, up to Chromium's largest, past which Chromium keeps to it and Firefox doesn't.
+        // Huge: up to Chromium's largest.
         ("huge", svg("width=\"100000\" height=\"1e7\"", ""), Some((100_000, 10_000_000))),
-        ("single", svg("width=\"17895697\" height=\"10\"", ""), Some((17_895_696, 10))),
         ("largest", svg(&format!("width=\"{max}\" height=\"10\""), ""), Some((max, 10))),
         ("proportions", svg("width=\"2e7\" viewBox=\"0 0 1 1\"", ""), Some((20_000_000, 20_000_000))),
         ("over", svg("width=\"33554430\" height=\"10\"", ""), None),
@@ -800,121 +788,12 @@ fn an_svgs_size_is_the_one_browsers_draw_it_at() {
     ];
     svg_sizes(&dir, &s, &cases);
 
-    // A file refused for what it draws was read only up to the refusal, so a style sheet or an animation may come
-    // after: neither em nor px gives it a size.
+    // A file refused for what it draws isn't drawn, so it gets no size.
     for (name, attrs) in [("complex-em", "width=\"1em\" height=\"1em\""), ("complex-px", "width=\"10\" height=\"10\"")] {
         let path = format!("{name}.svg");
         put(&dir, &path, svg(attrs, &"<rect/>".repeat(50_000)).as_bytes());
         assert_eq!(file(&s, &path, &[])["image"], json!({ "type": "image/svg+xml", "refused": "complex" }), "{path}");
     }
-}
-
-// em and rem are of the root's font size, where Chromium and Firefox agree on it: its font-size attribute, a number that
-// isn't negative in px or with a unit whose size is known (em, rem and % being of the default 16px), or the font-size
-// declarations of a plain style attribute (name: value, apart by ';'), which beat it, the last one winning. Anything
-// else the browsers read differently or the server doesn't read (a keyword, a function, a negative size, the font
-// shorthand, all, !important, a string, a comment, an escape, a bare number in a declaration) leaves the size unknown,
-// as do a font size of 0 and one over 8,192px, past which Firefox rounds it (9,000 is 8,992).
-#[test]
-fn an_svgs_em_is_of_the_font_size_its_root_sets() {
-    let (dir, s) = repo();
-    let em = |attrs: &str| svg(&format!("width=\"10em\" height=\"5em\" {attrs}"), "");
-    let font_size = |v: &str| em(&format!("font-size=\"{v}\""));
-    let style = |v: &str| em(&format!("style=\"{v}\""));
-    let cases = [
-        // The attribute.
-        ("none", em(""), Some((160, 80))),
-        ("number", font_size("20"), Some((200, 100))),
-        ("px", font_size("20px"), Some((200, 100))),
-        ("pt", font_size("12pt"), Some((160, 80))),
-        ("pc", font_size("1.5pc"), Some((240, 120))),
-        ("in", font_size("0.25in"), Some((240, 120))),
-        ("em", font_size("2em"), Some((320, 160))),
-        ("rem", font_size("2rem"), Some((320, 160))),
-        ("percent", font_size("150%"), Some((240, 120))),
-        ("fraction", font_size("20.5"), Some((205, 103))),
-        ("spaced", font_size(" +2e1 "), Some((200, 100))),
-        ("upper", font_size("20PX"), Some((200, 100))),
-        ("largest", svg("width=\"1em\" height=\"2em\" font-size=\"8192\"", ""), Some((8192, 16384))),
-        ("keyword", font_size("large"), None),
-        ("relative-keyword", font_size("larger"), None),
-        ("calc", font_size("calc(10px + 10px)"), None),
-        ("comment", font_size("/*a*/20"), None),
-        ("escape", font_size("l\\61 rge"), None),
-        ("negative", font_size("-5"), None),
-        ("junk", font_size("big"), None),
-        ("apart", font_size("20 px"), None),
-        ("viewport", font_size("10vw"), None),
-        ("zero", font_size("0"), None),
-        ("over", svg("width=\"1em\" height=\"2em\" font-size=\"9000\"", ""), None),
-        // A style attribute that sets no font size changes nothing; one that does beats the attribute.
-        ("fill", style("fill:red"), Some((160, 80))),
-        ("style", style("font-size:20px"), Some((200, 100))),
-        ("style-rem", svg("width=\"10rem\" height=\"5rem\" style=\"font-size:20px\"", ""), Some((200, 100))),
-        ("both", em("font-size=\"30\" style=\"font-size:20px\""), Some((200, 100))),
-        ("attribute-kept", em("font-size=\"30\" style=\"fill:red\""), Some((300, 150))),
-        ("style-upper", style("FONT-SIZE:20PX"), Some((200, 100))),
-        ("style-spaced", style(" font-size : 20px "), Some((200, 100))),
-        ("among", style("fill:red;font-size:20px;stroke:blue"), Some((200, 100))),
-        ("empty", style("font-size:20px;;fill:red"), Some((200, 100))),
-        ("last", style("font-size:20px; font-size:30px"), Some((300, 150))),
-        ("entity", style("font-size:20px&#59;font-size:30px"), Some((300, 150))),
-        ("style-units", style("font-size:150%"), Some((240, 120))),
-        // Unknown in the style attribute: a bare number (Chromium takes it for px, Firefox ignores it), and anything
-        // but plain declarations of a font size the attribute could hold.
-        ("bare", style("font-size:20"), None),
-        ("font", style("font: 20px serif"), None),
-        ("all", style("font-size:20px; all: initial"), None),
-        ("important", style("font-size:20px !important"), None),
-        ("string", style("content:'a'; font-size:20px"), None),
-        ("comment-in-style", style("font-size:/*x*/20px"), None),
-        ("escape-in-style", style("f\\6f nt-size:20px"), None),
-        ("url", style("fill:url(#a); font-size:20px"), None),
-        ("brace", style("font-size:30px; }font-size:20px"), None),
-        ("style-keyword", style("font-size:large"), None),
-        ("style-junk", style("font-size:nope"), None),
-        ("no-colon", style("font-size 20px"), None),
-        // A size given in px doesn't need the font's.
-        ("px-anyway", svg("width=\"40\" height=\"20\" style=\"font: 20px var(--f)\"", ""), Some((40, 20))),
-    ];
-    svg_sizes(&dir, &s, &cases);
-}
-
-// A style sheet the file applies leaves em and rem unknown only when it could set the root's font size: when it says
-// font anywhere (any case), sets the all property, or holds an escape. A <style>'s text is read with its references
-// and CDATA, a data: URL's (an xml-stylesheet's, a link's, an @import's) decoded, and a data: URL that isn't text/css,
-// an xml-stylesheet that names an element or another file, and an SVG the file embeds apply nothing to its root.
-#[test]
-fn a_style_sheet_leaves_em_unknown_only_if_it_could_set_a_font_size() {
-    let (dir, s) = repo();
-    let sheet = |css: &str| svg("width=\"10em\" height=\"5em\" font-size=\"20\"", &format!("<style>{css}</style>"));
-    let linked = |href: &str| format!("<?xml-stylesheet href=\"{href}\" type=\"text/css\"?>\n{}", svg("width=\"10em\" height=\"5em\"", ""));
-    let embedded = "%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cstyle%3Esvg{font-size:20px}%3C/style%3E%3C/svg%3E";
-    let cases = [
-        ("fill", sheet("rect { fill: red }"), Some((200, 100))),
-        ("all-words", sheet(".all { fill: red } @media all { rect { fill: blue } }"), Some((200, 100))),
-        ("cdata", sheet("<![CDATA[ rect > g { fill: red } ]]>"), Some((200, 100))),
-        ("font-size", sheet("svg { font-size: 30px }"), None),
-        ("root", sheet(":root { font-size: 30px }"), None),
-        ("anywhere", sheet("rect { FONT-family: serif }"), None),
-        ("keyframes", sheet("@keyframes a { to { font-size: 30px } } svg { animation: a 1s }"), None),
-        ("all", sheet("svg { ALL /* x */ : initial }"), None),
-        ("escape", sheet("svg { f\\6f nt-size: 30px }"), None),
-        ("reference", sheet("svg { &#102;ont-size: 30px }"), None),
-        ("in-cdata", sheet("<![CDATA[ svg { font-size: 30px } ]]>"), None),
-        ("import", sheet("@import url(\"data:text/css,svg%7Bf%6Fnt-size:30px%7D\");"), None),
-        ("import-plain", sheet("@import url(\"data:,svg%7Bf%6Fnt-size:30px%7D\");"), Some((200, 100))),
-        ("linked", linked("data:text/css,rect%7Bfill:red%7D"), Some((160, 80))),
-        ("linked-font", linked("data:text/css,svg%7Bf%6Fnt-size:20px%7D"), None),
-        ("linked-base64", linked("data:text/css;base64,c3Zne2ZvbnQtc2l6ZToyMHB4fQ=="), None),
-        ("linked-plain", linked("data:,svg%7Bfont-size:20px%7D"), Some((160, 80))),
-        ("linked-element", linked("#s").replace("<rect", "<desc id=\"s\">svg{font-size:20px}</desc><rect"), Some((160, 80))),
-        ("linked-file", linked("style.css"), Some((160, 80))),
-        ("html-link", svg("width=\"10em\" height=\"5em\"", "<foreignObject><link xmlns=\"http://www.w3.org/1999/xhtml\" rel=\"stylesheet\" href=\"data:text/css,svg%7Bfont-size:20px%7D\"/></foreignObject>"), None),
-        ("html-style", svg("width=\"10em\" height=\"5em\"", "<foreignObject><style xmlns=\"http://www.w3.org/1999/xhtml\">svg{font-size:20px}</style></foreignObject>"), None),
-        ("embedded", svg("width=\"10em\" height=\"5em\"", &format!("<image width=\"10\" height=\"10\" href=\"data:image/svg+xml,{embedded}\"/>")), Some((160, 80))),
-    ];
-    svg_sizes(&dir, &s, &cases);
 }
 
 // calc(), min(), max() and clamp() in a width or height: Chromium works them out, and Firefox ignores them and draws its
@@ -934,66 +813,6 @@ fn an_svgs_math_functions_leave_its_size_unknown() {
         ("spaced", wide(" calc(30px) "), None),
         ("escape", wide("c\\61 lc(10px)"), None),
         ("unclosed", wide("calc((10px + 20px"), None),
-    ];
-    svg_sizes(&dir, &s, &cases);
-}
-
-// An animation's references are checked against the root's ids as a set, so the work stays linear in the file's length:
-// a root of 15,000 ids with an animation of 15,000 references took 2 s in a debug build when each was compared with
-// each, and twice those 8 s. This one, of 60,000 each (1 MB), would take about half a minute.
-#[test]
-fn an_animation_with_many_references_is_read_quickly() {
-    let (dir, s) = repo();
-    let n = 60_000;
-    let text = format!(
-        "<svg {SVG_NS} width=\"10\" height=\"5\"{}><set attributeName=\"width\" to=\"20\"{}/></svg>\n",
-        " id=\"a\"".repeat(n),
-        " href=\"#b\"".repeat(n)
-    );
-    put(&dir, "many.svg", text.as_bytes());
-    let start = std::time::Instant::now();
-    let info = &file(&s, "many.svg", &[])["image"];
-    assert!(start.elapsed() < std::time::Duration::from_secs(10), "many.svg took {:?}", start.elapsed());
-    // Its attributes repeat, so it isn't well formed either.
-    assert_eq!(info["refused"], json!("malformed"));
-}
-
-// An animation of the root's width, height or viewBox, or of its font-size when em or rem size it, may change the size
-// it is drawn at (Chromium animates a width, both browsers a viewBox and a font-size), so it leaves the size unknown,
-// whenever it begins: one the root holds that names no other element, or one that names the root by its id. An
-// animation of another element's size changes nothing.
-#[test]
-fn an_animation_of_the_roots_size_leaves_it_unknown() {
-    let (dir, s) = repo();
-    let em = |inside: &str| svg("id=\"r\" width=\"10em\" height=\"5em\"", inside);
-    let px = |inside: &str| svg("id=\"r\" width=\"10\" height=\"5\"", inside);
-    let cases = [
-        ("set-font", em("<set attributeName=\"font-size\" to=\"20\"/>"), None),
-        ("animate-font", em("<animate attributeName=\"font-size\" values=\"20;20\" dur=\"10s\"/>"), None),
-        ("later", em("<set attributeName=\"font-size\" to=\"20\" begin=\"5s\"/>"), None),
-        ("font", em("<set attributeName=\"font\" to=\"20px serif\"/>"), None), // Firefox
-        ("upper", em("<set attributeName=\"FONT-SIZE\" to=\"20\"/>"), None), // Firefox
-        ("width", px("<set attributeName=\"width\" to=\"20\"/>"), None),
-        ("height", px("<animate attributeName=\"height\" from=\"20\" to=\"20\" dur=\"1s\"/>"), None),
-        ("viewbox", svg("width=\"40\" viewBox=\"0 0 100 50\"", "<set attributeName=\"viewBox\" to=\"0 0 100 100\"/>"), None),
-        ("by-id", px("<g><g><set href=\"#r\" attributeName=\"width\" to=\"20\"/></g></g>"), None),
-        ("by-xlink", em("<g><set xlink:href=\"#r\" attributeName=\"font-size\" to=\"20\"/></g>"), None),
-        ("by-escaped-id", em("<g><set href=\"#%72\" attributeName=\"font-size\" to=\"20\"/></g>"), None),
-        ("after", em("<defs><set href=\"#r\" attributeName=\"font-size\" to=\"20\"/></defs>"), None),
-        ("empty-href", px("<set href=\"\" attributeName=\"width\" to=\"20\"/>"), None), // Chromium
-        ("prefixed", px("<s:set xmlns:s=\"http://www.w3.org/2000/svg\" attributeName=\"width\" to=\"20\"/>"), None),
-        // Left alone.
-        ("font-px", px("<set attributeName=\"font-size\" to=\"20\"/>"), Some((10, 5))),
-        ("rect", px("<rect width=\"8\" height=\"6\"><set attributeName=\"width\" to=\"20\"/></rect>"), Some((10, 5))),
-        ("group", px("<g><set attributeName=\"width\" to=\"20\"/></g>"), Some((10, 5))),
-        ("names-other", px("<set href=\"#x\" attributeName=\"width\" to=\"20\"/><rect id=\"x\"/>"), Some((10, 5))),
-        ("names-nothing", px("<set href=\"#nope\" attributeName=\"width\" to=\"20\"/>"), Some((10, 5))),
-        ("spaced", px("<set attributeName=\" width \" to=\"20\"/>"), Some((10, 5))),
-        ("style", em("<set attributeName=\"style\" to=\"font-size:20px\"/>"), Some((160, 80))),
-        ("transform", px("<animateTransform attributeName=\"width\" type=\"scale\" to=\"2\" dur=\"1s\"/>"), Some((10, 5))),
-        ("css", px("<style>@keyframes a { to { width: 20px } } svg { animation: a 1s }</style>"), Some((10, 5))),
-        ("inner-svg", px("<svg><set attributeName=\"width\" to=\"20\"/></svg>"), Some((10, 5))),
-        ("embedded", px("<image href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='9'%3E%3Cset attributeName='width' to='20'/%3E%3C/svg%3E\"/>"), Some((10, 5))),
     ];
     svg_sizes(&dir, &s, &cases);
 }
@@ -1120,8 +939,8 @@ fn an_svg_whose_uses_draw_each_other_is_refused() {
 
 // A browser stops at the first error in an SVG's markup, so where it isn't well formed the count goes on as far as it
 // can and only ever counts more: an element left open holds the rest of the file, and a stray end tag is skipped. A
-// file that draws too much is refused for that, well formed or not; one that doesn't is refused as malformed. Each of
-// these is answered (the client gives up after 20 seconds), without a panic (a 500).
+// file that draws too much is refused for that, well formed or not; one that doesn't is left for the browser, which
+// draws nothing of it. Each of these is answered (the client gives up after 20 seconds), without a panic (a 500).
 #[test]
 fn markup_that_isnt_well_formed_is_still_counted_and_never_hangs() {
     let (dir, s) = repo();
@@ -1149,29 +968,29 @@ fn markup_that_isnt_well_formed_is_still_counted_and_never_hangs() {
     ));
     put(&dir, "hidden.svg", hidden.as_bytes());
     svg_drawn(&s, "hidden.svg");
-    // Malformed in small ways, each counted to its end and refused for its first error.
+    // Malformed in small ways, each counted to its end and served.
     let broken = [
-        (format!("{svg_tag}<g><rect></svg>\n"), "</svg> doesn't close <rect>"),
-        (format!("{svg_tag}</g></g><rect/>"), "</g> doesn't close <svg>"),
-        (format!("{svg_tag}< g><g/ ><g a\"b c='d'>"), "a '<' that starts no tag (in text, write &lt;)"),
-        (format!("{svg_tag}<"), "a '<' that starts no tag (in text, write &lt;)"),
-        (format!("{svg_tag}</"), "a '</' that starts no end tag"),
-        (format!("{svg_tag}<g id=\"a\" href=\"#a\"><use"), "the start tag of <use> isn't ended by '>'"),
-        (format!("{svg_tag}<use href=\"#a&#99999999999;&#x;&bogus;&\"/><g id=\"a\"/>"), "&#99999999999; is a character XML doesn't allow"),
+        format!("{svg_tag}<g><rect></svg>\n"),
+        format!("{svg_tag}</g></g><rect/>"),
+        format!("{svg_tag}< g><g/ ><g a\"b c='d'>"),
+        format!("{svg_tag}<"),
+        format!("{svg_tag}</"),
+        format!("{svg_tag}<g id=\"a\" href=\"#a\"><use"),
+        format!("{svg_tag}<use href=\"#a&#99999999999;&#x;&bogus;&\"/><g id=\"a\"/>"),
     ];
-    for (n, (text, reason)) in broken.iter().enumerate() {
+    for (n, text) in broken.iter().enumerate() {
         let path = format!("broken{n}.svg");
         put(&dir, &path, text.as_bytes());
-        malformed(&s, &path, reason, 1);
+        svg_drawn(&s, &path);
     }
     // What would take a naive reader quadratic time, longer than the client waits: 400,000 stray end tags under 40,000
     // open elements, and one <use> with 100,000 references.
     let open = svg_doc(&format!("{}{}", "<g>".repeat(40_000), "</x>".repeat(400_000)));
     put(&dir, "open.svg", open.as_bytes());
-    malformed(&s, "open.svg", "elements nested over 5,000 deep", 1);
+    svg_drawn(&s, "open.svg");
     let refs: String = (0..100_000).map(|n| format!(" href=\"#n{n}\"")).collect();
     put(&dir, "refs.svg", svg_doc(&format!("<use{refs}/>")).as_bytes());
-    malformed(&s, "refs.svg", "<use> has two href attributes", 1);
+    svg_drawn(&s, "refs.svg");
     // A chain of 20,000 groups, each a <use> of the next, is walked 20,000 deep without recursion (which would overflow
     // the stack), and is refused: its <use>s, each counted where it stands, draw about 400 million.
     let chain: String = (1..20_000).rev().map(|n| format!("<g id=\"c{n}\"><use href=\"#c{}\"/></g>", n - 1)).collect();
@@ -1179,222 +998,9 @@ fn markup_that_isnt_well_formed_is_still_counted_and_never_hangs() {
     too_complex(&s, "chain.svg");
 }
 
-// ---------------------------------------------------------------- SVGs browsers draw nothing of
-
-// An SVG refused as not well formed, with the reason and the line /api/file gives, which /api/image's 415 says too.
-fn malformed(s: &Server, path: &str, reason: &str, line: usize) {
-    let info = json!({ "type": "image/svg+xml", "refused": "malformed", "reason": reason, "line": line });
-    refused(s, path, info, 415, &format!("{path} is not a well-formed SVG: {reason} (line {line})"));
-}
+// ---------------------------------------------------------------- SVGs that aren't well formed
 
 const SVG_NS: &str = "xmlns=\"http://www.w3.org/2000/svg\"";
-const SVG11: &str = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">";
-
-// A doctype with the public ID `id`.
-fn public(id: &str) -> String {
-    format!("<!DOCTYPE svg PUBLIC \"{id}\" \"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">")
-}
-
-// An SVG of 40 × 30 whose root's start tag is on line 1, after `before` (an XML declaration, a doctype), and `body`
-// from line 2.
-fn svg_lines(before: &str, body: &str) -> Vec<u8> {
-    format!("{before}<svg {SVG_NS} width=\"40\" height=\"30\">\n{body}\n</svg>\n").into_bytes()
-}
-
-// The same with `bytes`, which needn't be UTF-8, in its body between `pre` and `post`.
-fn svg_bytes(before: &str, pre: &str, bytes: &[u8], post: &str) -> Vec<u8> {
-    let mut svg = format!("{before}<svg {SVG_NS} width=\"40\" height=\"30\">\n{pre}").into_bytes();
-    svg.extend_from_slice(bytes);
-    svg.extend_from_slice(format!("{post}\n</svg>\n").as_bytes());
-    svg
-}
-
-// Browsers draw nothing of an SVG that isn't well-formed XML (with namespaces) or whose root isn't an <svg> in the SVG
-// namespace: Chromium 156 and Firefox 157 both fail to load each of these as an <img>. So rather than an image that
-// can't be loaded, /api/file says why and where, as the first error the file has, and /api/image refuses it with that.
-// Each was drawn in both browsers, and those that either browser draws, below, are not refused: a refusal hides the
-// image in every browser.
-#[test]
-fn an_svg_that_isnt_well_formed_is_refused_with_why_and_where() {
-    let (dir, s) = repo();
-    let svg = |body: &str| svg_lines("", body);
-    let after = |end: &str| [svg(""), end.as_bytes().to_vec()].concat();
-    let root = |attrs: &str| format!("<svg {attrs}><rect/></svg>\n").into_bytes();
-    let deep = |n: usize| svg(&format!("{}{}", "<g>".repeat(n - 1), "</g>".repeat(n - 1)));
-    let no_tag = "a '<' that starts no tag (in text, write &lt;)";
-    let slash = "a '/' in <rect> that isn't right before its '>'";
-    let dashes = "\"--\" in a comment";
-    let late = "an XML declaration that isn't at the very start";
-    let no_svg = "no xmlns=\"http://www.w3.org/2000/svg\" on the root <svg>";
-    let not_utf8 = "bytes that aren't UTF-8";
-    let undeclare = "xmlns:x=\"\" can't undeclare a prefix";
-    let cases = [
-        // Tags. Lines end at "\n", "\r\n" or a "\r" alone.
-        ("mismatched", svg("<g>\n<rect/>\n</h>\n</g>"), "</h> doesn't close <g>", 4),
-        ("crlf", format!("<svg {SVG_NS}>\r\n<g>\r\n</h></g></svg>").into_bytes(), "</h> doesn't close <g>", 3),
-        ("cr", format!("<svg {SVG_NS}>\r<g>\r\r</h></g></svg>").into_bytes(), "</h> doesn't close <g>", 4),
-        ("unclosed-root", format!("<svg {SVG_NS}>\n<rect/>\n").into_bytes(), "<svg> isn't closed", 1),
-        ("unclosed", svg("<g>\n<rect/>"), "</svg> doesn't close <g>", 4),
-        ("second-root", after("<svg/>"), "<svg> after the root element ends", 4),
-        ("text-after", after("hello"), "text after the root element ends", 4),
-        ("element-after", after("<rect/>"), "<rect> after the root element ends", 4),
-        ("doctype-inside", svg("<!DOCTYPE svg>"), "a doctype after the root element starts", 2),
-        ("doctype-after", after("<!DOCTYPE svg>"), "a doctype after the root element starts", 4),
-        ("spaced-tag", svg("< rect/>"), no_tag, 2),
-        ("spaced-end", svg("<g></ g>"), "a '</' that starts no end tag", 2),
-        ("end-attribute", svg("<g></g a=\"1\">"), "the end tag </g> holds more than its name", 2),
-        ("deep", deep(5_001), "elements nested over 5,000 deep", 2),
-        // Attributes.
-        ("repeated", svg("<rect width=\"8\" width=\"6\"/>"), "<rect> has two width attributes", 2),
-        ("repeated-root", root(&format!("{SVG_NS} width=\"40\" width=\"30\"")), "<svg> has two width attributes", 1),
-        ("no-value", svg("<rect hidden/>"), "hidden on <rect> has no value", 2),
-        ("unquoted", svg("<rect width=8/>"), "the value of width on <rect> isn't quoted", 2),
-        ("unclosed-quote", svg("<rect class=\"a/>"), "the value of class on <rect> isn't closed", 2),
-        ("unspaced", svg("<rect a=\"1\"b=\"2\"/>"), "no space before b in <rect>", 2),
-        ("unspaced-root", root(&format!("{SVG_NS} width=\"40\"height=\"30\"")), "no space before height in <svg>", 1),
-        ("lt-in-value", svg("<rect class=\"a<b\"/>"), "a '<' in the value of class on <rect>", 2),
-        ("lt-spaced", svg("<rect title=\"a < b\"/>"), "a '<' in the value of title on <rect>", 2),
-        ("slash", svg("<rect / >"), slash, 2),
-        ("slash-before", svg("<rect/ >"), slash, 2),
-        // Text and references: XML defines five entities, which a doctype naming a DTD adds none to, unless its public
-        // ID is one of XHTML's or MathML's (see the drawn cases), exactly.
-        ("amp", svg("<text>a & b</text>"), "a '&' that starts no reference (in text, write &amp;)", 2),
-        ("lt", svg("<text>a < b</text>"), no_tag, 2),
-        ("cdata-end", svg("<text>a ]]> b</text>"), "\"]]>\" in text", 2),
-        ("nbsp", svg_lines(SVG11, "<text>&nbsp;</text>"), "&nbsp; isn't defined", 2),
-        ("nbsp-bare", svg("<text>&nbsp;</text>"), "&nbsp; isn't defined", 2),
-        ("nbsp-basic", svg_lines(&public("-//W3C//DTD XHTML Basic 1.1//EN"), "<text>&nbsp;</text>"), "&nbsp; isn't defined", 2),
-        ("nbsp-case", svg_lines(&public("-//W3C//DTD XHTML 1.1//en"), "<text>&nbsp;</text>"), "&nbsp; isn't defined", 2),
-        ("copy", svg_lines("<!DOCTYPE svg SYSTEM \"svg.dtd\">", "<text>&copy;</text>"), "&copy; isn't defined", 2),
-        ("upper-x", svg("<text>&#X41;</text>"), "&#X41; isn't a character reference", 2),
-        ("no-digits", svg("<text>&#;</text>"), "&#; isn't a character reference", 2),
-        ("no-semicolon", svg("<text>&amp</text>"), "&amp isn't ended by ';'", 2),
-        ("ref-control", svg("<text>&#1;</text>"), "&#1; is a character XML doesn't allow", 2),
-        ("ref-nul", svg("<text>&#0;</text>"), "&#0; is a character XML doesn't allow", 2),
-        ("ref-surrogate", svg("<text>&#xD800;</text>"), "&#xD800; is a character XML doesn't allow", 2),
-        ("ref-fffe", svg("<text>&#xFFFE;</text>"), "&#xFFFE; is a character XML doesn't allow", 2),
-        ("ref-over", svg("<text>&#x110000;</text>"), "&#x110000; is a character XML doesn't allow", 2),
-        // Comments, CDATA sections, processing instructions and the XML declaration.
-        ("dashes", svg("<!-- a -- b -->"), dashes, 2),
-        ("dash-end", svg("<!-- a --->"), dashes, 2),
-        ("cdata-open", svg("<style><![CDATA[rect {}</style>"), "a CDATA section isn't closed", 2),
-        ("cdata-case", svg("<![cdata[ x ]]>"), "a '<!' that starts no comment or CDATA section", 2),
-        ("no-target", svg("<? ?>"), "a processing instruction without a target", 2),
-        ("late-declaration", svg("<?xml version=\"1.0\"?>"), late, 2),
-        ("spaced-declaration", svg_lines(" <?xml version=\"1.0\"?>", ""), late, 1),
-        ("commented-declaration", svg_lines("<!-- x --><?xml version=\"1.0\"?>", ""), late, 1),
-        ("upper-declaration", svg_lines("<?XML version=\"1.0\"?>", ""), "a processing instruction can't be named XML", 1),
-        ("version", svg_lines("<?xml version=\"2.0\"?>", ""), "version=\"2.0\" isn't an XML version", 1),
-        ("no-version", svg_lines("<?xml encoding=\"UTF-8\"?>", ""), "an XML declaration without a version", 1),
-        ("pseudo-attribute", svg_lines("<?xml version=\"1.0\" foo=\"bar\"?>", ""), "foo isn't part of an XML declaration", 1),
-        ("doctype-case", svg_lines("<!doctype svg>", ""), "a doctype is written <!DOCTYPE", 1),
-        ("doctype-keyword", svg_lines("<!DOCTYPE svg SYSTEMx \"a\">", ""), "the doctype has no quoted system ID", 1),
-        // Characters: those XML doesn't allow, and bytes that aren't UTF-8 where it is the encoding.
-        ("fffe", svg("<text>\u{fffe}</text>"), "U+FFFE isn't allowed in XML", 2),
-        ("ffff", svg("<text>\u{ffff}</text>"), "U+FFFF isn't allowed in XML", 2),
-        ("control", svg("<text>a\u{1}b</text>"), "U+0001 isn't allowed in XML", 2),
-        // ESC too, in UTF-8: only under a legacy encoding, where it can switch to ISO-2022-JP, is it refused for that.
-        ("escape", svg("<text>a\u{1b}b</text>"), "U+001B isn't allowed in XML", 2),
-        ("latin1", svg_bytes("", "<text>", &[0xe9], "</text>"), not_utf8, 2),
-        ("latin1-comment", svg_bytes("", "<!-- ", &[0xe9], " -->"), not_utf8, 2),
-        ("latin1-attribute", svg_bytes("", "<rect class=\"", &[0xe9], "\"/>"), not_utf8, 2),
-        ("overlong", svg_bytes("", "<text>", &[0xc0, 0xaf], "</text>"), not_utf8, 2),
-        ("surrogate", svg_bytes("", "<text>", &[0xed, 0xa0, 0x80], "</text>"), not_utf8, 2),
-        ("utf8-label", svg_bytes("<?xml version=\"1.0\" encoding=\"utf8\"?>", "<text>", &[0xe9], "</text>"), not_utf8, 2),
-        ("utf16-label", svg_bytes("<?xml version=\"1.0\" encoding=\"UTF-16\"?>", "<text>", &[0xe9], "</text>"), not_utf8, 2),
-        ("replacement-label", svg_bytes("<?xml version=\"1.0\" encoding=\"iso-2022-kr\"?>", "<text>", &[0xe9], "</text>"), not_utf8, 2),
-        ("bom-latin1", [b"\xef\xbb\xbf".to_vec(), svg_bytes("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>", "<text>", &[0xe9], "</text>")].concat(), not_utf8, 2),
-        // Names and namespaces.
-        ("digit", svg("<1a/>"), "a name can't start with '1'", 2),
-        ("colon", svg("<:a/>"), "the name :a starts with ':'", 2),
-        ("colons", svg("<a:b:c xmlns:a=\"urn:x\"/>"), "the name a:b:c has more than one ':'", 2),
-        ("nbsp-name", svg("<rect\u{a0}width=\"1\"/>"), "U+00A0 in <rect>, where an attribute's name should be", 2),
-        ("prefix", svg("<a:b/>"), "the prefix a of <a:b> isn't declared", 2),
-        ("xlink", svg("<use xlink:href=\"#a\"/>"), "the prefix xlink of xlink:href on <use> isn't declared", 2),
-        ("undeclared", root(&format!("{SVG_NS} xmlns:x=\"\"")), undeclare, 1),
-        ("undeclared-within", svg("<g xmlns:x=\"\"/>"), undeclare, 2),
-        ("rebound-xml", svg("<g xmlns:xml=\"urn:x\"/>"), "the prefix xml can't be bound to another namespace", 2),
-        ("bound-xmlns", svg("<g xmlns:xmlns=\"urn:x\"/>"), "the prefix xmlns can't be declared", 2),
-        ("same-attribute", svg("<rect xmlns:a=\"urn:u\" xmlns:b=\"urn:u\" a:x=\"1\" b:x=\"2\"/>"), "a:x and b:x on <rect> are the same attribute", 2),
-        ("out-of-scope", svg("<g xmlns:a=\"urn:x\"><a:r/></g>\n<a:r/>"), "the prefix a of <a:r> isn't declared", 3),
-        ("open-br", svg("<foreignObject><div xmlns=\"http://www.w3.org/1999/xhtml\">a<br>b</div></foreignObject>"), "</div> doesn't close <br>", 2),
-        ("no-xmlns", root("width=\"40\" height=\"30\""), no_svg, 1),
-        ("prefixed-xmlns", root("xmlns:svg=\"http://www.w3.org/2000/svg\""), no_svg, 1),
-        ("xhtml", root("xmlns=\"http://www.w3.org/1999/xhtml\""), "the root <svg> is in the namespace \"http://www.w3.org/1999/xhtml\", not \"http://www.w3.org/2000/svg\"", 1),
-    ];
-    for (name, text, reason, line) in &cases {
-        let path = format!("{name}.svg");
-        put(&dir, &path, text);
-        malformed(&s, &path, reason, *line);
-    }
-
-    let latin1 = |label: &str, pre: &str, bytes: &[u8], post: &str| svg_bytes(&format!("<?xml version=\"1.0\" encoding=\"{label}\"?>"), pre, bytes, post);
-    let html_entities = |id: &str| svg_lines(&public(id), "<text id=\"a&eacute;\">a&nbsp;b&hellip;&alpha;</text>");
-    let drawn = [
-        // Both browsers draw these.
-        ("references", svg("<text>&amp;&#65;&#x41;&lt;&#0065;&#x9;&apos;&quot;&gt;</text>")),
-        // Under a doctype whose public ID is one of these, both define HTML's entities, whatever the root's name.
-        ("xhtml-transitional", html_entities("-//W3C//DTD XHTML 1.0 Transitional//EN")),
-        ("xhtml-strict", html_entities("-//W3C//DTD XHTML 1.0 Strict//EN")),
-        ("xhtml-frameset", html_entities("-//W3C//DTD XHTML 1.0 Frameset//EN")),
-        ("xhtml11", html_entities("-//W3C//DTD XHTML 1.1//EN")),
-        ("xhtml-basic", html_entities("-//W3C//DTD XHTML Basic 1.0//EN")),
-        ("xhtml-mathml", html_entities("-//W3C//DTD XHTML 1.1 plus MathML 2.0//EN")),
-        ("xhtml-mathml-svg", html_entities("-//W3C//DTD XHTML 1.1 plus MathML 2.0 plus SVG 1.1//EN")),
-        ("mathml", html_entities("-//W3C//DTD MathML 2.0//EN")),
-        ("mobile10", html_entities("-//WAPFORUM//DTD XHTML Mobile 1.0//EN")),
-        ("mobile11", html_entities("-//WAPFORUM//DTD XHTML Mobile 1.1//EN")),
-        ("mobile12", html_entities("-//WAPFORUM//DTD XHTML Mobile 1.2//EN")),
-        ("html-root", svg_lines("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" \"about:blank\">", "<text>&nbsp;</text>")),
-        ("gt", svg("<text class=\"a>b\">a > b ]] ></text><rect class='a\"b' id=\"x\ny\"/>")),
-        ("characters", svg("<text>\u{fdd0}\u{85}\u{2028}\u{7f}\u{80}</text>")),
-        ("spaced", format!("<svg {SVG_NS} width = \"40\"  height =\n\"30\"><g></g ></svg>").into_bytes()),
-        ("leading-space", format!("  \n<svg {SVG_NS}/>").into_bytes()),
-        ("bom", svg_lines("\u{feff}<?xml version=\"1.0\"?>", "")),
-        ("declaration", svg_lines("<?xml version='1.0' encoding='bogus-enc' standalone=\"yes\"?>", "")),
-        ("utf16-declared", svg_lines("<?xml version=\"1.0\" encoding=\"UTF-16\"?>", "")),
-        ("xml-space", svg("<text xml:space=\"preserve\">a</text><g xmlns=\"\"><x/></g>")),
-        ("xml-bound", root(&format!("{SVG_NS} xmlns:xml=\"http://www.w3.org/XML/1998/namespace\""))),
-        ("xlink-declared", svg_lines("", "<use xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"#a\"/>")),
-        ("non-ascii", svg("<é/>")),
-        ("pis", svg_lines("<?xml-stylesheet href=\"#x\"?>", "<?xmlfoo x?><?p x?>")),
-        ("hidden-markup", svg("<!-- & < --><style><![CDATA[ a & b < c ]]></style><![CDATA[ x ]]><!--- a -->")),
-        ("doctype", svg_lines(SVG11, "")),
-        ("long-name", svg(&format!("<{}/>", "a".repeat(5_000)))),
-        ("attributes", svg(&format!("<rect {}/>", (0..3_000).map(|n| format!("a{n}=\"1\"")).collect::<Vec<_>>().join(" ")))),
-        ("deep-enough", deep(5_000)),
-        ("after-root", after("\n<!-- x -->\n<?p x?>\n")),
-        // Chromium draws these, and Firefox doesn't, or the other way round: they are let be.
-        ("xml11", svg_lines("<?xml version=\"1.1\"?>", "")),
-        ("xmlns-twice", root(&format!("{SVG_NS} {SVG_NS}"))),
-        ("pi-colon", svg("<?a:b x?>")),
-        ("local-digit", svg("<a:1b xmlns:a=\"urn:x\"/>")),
-        ("xml-element", svg("<xml:a/>")),
-        ("bound-to-xml", svg("<g xmlns:a=\"http://www.w3.org/XML/1998/namespace\"/>")),
-        ("encoding-name", svg_lines("<?xml version=\"1.0\" encoding=\"8bit\"?>", "")),
-        ("doctype-unspaced", svg_lines("<!DOCTYPEsvg SYSTEM\"a\">", "")),
-        // A '<' followed by '/' or '!' in a value, after which Chromium reads on as XML doesn't.
-        ("lt-slash", svg("<rect class=\"</b\"/>")),
-        ("lt-comment", svg("<rect class=\"<!--x-->\"/>")),
-        ("lt-cdata", svg("<rect a=\"<![CDATA[\" b=\"]]>\"/>")),
-        ("fifth-edition", svg("<a\u{221}/><a\u{1f600}/>")),
-        ("latin1-declared", latin1("ISO-8859-1", "<text>", &[0xe9], "</text>")),
-        ("windows-1252", latin1("windows-1252", "<text>", &[0x93], "</text>")),
-        ("latin1-name", latin1("ISO-8859-1", "<", &[0xe9], "/>")),
-        ("shift-jis", latin1("Shift_JIS", "<text>", &[0x83, 0x41], "</text>")),
-        // Two-byte characters of Shift_JIS that end in '[' or ']', which no name can hold and which could end "]]>".
-        ("shift-jis-name", latin1("Shift_JIS", "<a", &[0x83, 0x5b], "/>")),
-        ("shift-jis-brackets", latin1("Shift_JIS", "<text>", &[0x83, 0x5d], "]></text>")),
-    ];
-    for (name, text) in &drawn {
-        let path = format!("{name}.svg");
-        put(&dir, &path, text);
-        let res = image(&s, &path, &[]);
-        assert_eq!(res.status, 200, "{path}: {}", res.text());
-        let info = &file(&s, &path, &[])["image"];
-        assert!(info["refused"].is_null() && info["v"].is_string(), "{path}: {info}");
-    }
-}
 
 // Browsers draw an SVG without an SVG it embeds that isn't well formed (in both, one that was to cover half the drawing
 // left that half empty), so that is no reason to refuse the file. And what is refused for what it draws or embeds is
@@ -1655,13 +1261,7 @@ fn an_image_a_style_sheet_embeds_is_checked() {
     let (small, huge) = (png_url(&png(10, 10)), png_url(&png(100_000, 100_000)));
     for (name, form) in &forms {
         put(&dir, &format!("{name}.svg"), form(&small).as_bytes());
-        if *name == "escaped" {
-            // Drawn, with no size: an escape in a style sheet could spell zoom, which Firefox applies.
-            let info = &file(&s, &format!("{name}.svg"), &[])["image"];
-            assert!(info["v"].is_string() && info["width"].is_null(), "{info}");
-        } else {
-            svg_drawn(&s, &format!("{name}.svg"));
-        }
+        svg_drawn(&s, &format!("{name}.svg"));
         put(&dir, &format!("{name}-huge.svg"), form(&huge).as_bytes());
         embeds_too_much(&s, &format!("{name}-huge.svg"));
     }
