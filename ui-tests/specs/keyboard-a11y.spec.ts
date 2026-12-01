@@ -269,7 +269,7 @@ test.describe('shortcuts', () => {
     await keysButton(page).click();
     const panel = keysPanel(page);
     await expect(panel).toBeVisible();
-    for (const text of ['parent folder', 'open / close a folder', 'move into the list', 'Home', 'End', 'Space']) {
+    for (const text of ['parent folder', 'open a folder', 'close a folder', 'move into the list', 'Home', 'End', 'Space']) {
       await expect(panel).toContainText(text);
     }
     await expect(panel.getByRole('heading', { name: 'File tree and commit list' })).toBeVisible();
