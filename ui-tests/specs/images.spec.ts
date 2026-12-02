@@ -4,7 +4,7 @@
 // another size than the server's (a PNG Firefox scales by its EXIF resolution) is drawn at the browser's once it has
 // loaded, and an image the server won't show says why without being asked for. An SVG keeps its text views and gets an Image view that draws it,
 // where its script never runs, and opened on its own it is a download; one that would draw too much, or embeds an image
-// too large, or isn't well-formed XML (with its error and line), says so instead. What the server counts as an image,
+// too large, says so instead, and one that isn't well-formed XML says it couldn't be loaded. What the server counts as an image,
 // and how it serves one, is tests/images.rs's; status-and-security.spec.ts opens one on its own, and markdown.spec.ts
 // has the preview's images.
 import type { Locator, Page } from '@playwright/test';
@@ -397,9 +397,9 @@ test('a changed SVG shows its text diff, and its Image view draws either side', 
   await expect.poll(async () => (await decodedImage(img)).pixel).toEqual(RED);
 });
 
-// The page takes an SVG's size from the server, never the browser's (which it makes up for one with only a viewBox),
-// so the server's has to be the size the browser draws it at: here in em, the default font's 16px, and in mm, with the
-// height the viewBox's proportions give.
+// The page takes an SVG's size from the server where it has one, not the browser's (which it makes up for one with
+// only a viewBox), so the server's has to be the size the browser draws it at: here in mm, with the height the
+// viewBox's proportions give. One in em the server leaves to the browser, and the caption then gives the browser's.
 test('an SVG sized in other units, or by one side and its viewBox, is drawn at the size the browser gives it', async ({ page, repo, revue }) => {
   const em = '<svg xmlns="http://www.w3.org/2000/svg" width="10em" height="5em" viewBox="0 0 100 50"><rect width="100" height="50" fill="#00f"/></svg>\n';
   const side = '<svg xmlns="http://www.w3.org/2000/svg" width="25.4mm" viewBox="0 0 100 50"><rect width="100" height="50" fill="#f00"/></svg>\n';
@@ -536,35 +536,22 @@ test('an SVG that embeds an image too large to show says why, and is never asked
   expect(asked).toEqual([]);
 });
 
-// Browsers draw nothing of an SVG that isn't well-formed XML, which the page could only say it couldn't load. The
-// server refuses it with its first error and that error's line, which the Image view says on the side that has it, and
-// a preview's placeholder too, again once an edit moves the error. Its side is never asked for.
-test("an SVG that isn't well formed says why and where, and is never asked for", async ({ page, repo, revue }) => {
+// Browsers draw nothing of an SVG that isn't well-formed XML. The server leaves that to them, so the Image view and a
+// preview's placeholder say it couldn't be loaded, while the side before the change is drawn.
+test("an SVG that isn't well formed says it couldn't be loaded", async ({ page, repo, revue }) => {
   repo.write('a.svg', svg('#ff0000'));
   repo.write('README.md', '# A\n\n![a](a.svg)\n');
   repo.commit('initial');
-  const broken = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6">\n<g>\n</h>\n</svg>\n';
-  repo.write('a.svg', broken);
+  repo.write('a.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6">\n<g>\n</h>\n</svg>\n');
   const s = await revue.start();
-  const asked = recordRequests(page, /^\/api\/image$/);
-  const why = "Not a well-formed SVG: </h> doesn't close <g> (line 3)";
-  const placeholder = page.locator('#main .markdown').getByText('[image: a]');
   await s.open(page, 'file=README.md');
-  await expect(placeholder).toHaveAttribute('title', why);
+  await expect(page.locator('#main .markdown').getByText('[image: a]')).toHaveAttribute('title', /\(couldn't be loaded\)$/);
   await treeRow(page, 'a.svg').click();
   await expect(addedLines(page.locator('#main')).first()).toContainText('<svg');
   await page.getByRole('button', { name: 'Image', exact: true }).click();
-  await expect(page.locator('#main figure.image')).toHaveText(`SVG · ${bytes(Buffer.from(broken))}${why}`);
-  // Before the change, it is drawn.
+  await expect(page.locator('#main figure.image')).toContainText("The image couldn't be loaded");
   await page.getByRole('button', { name: 'Before', exact: true }).click();
   expect(await decodedImage(page.getByRole('img', { name: 'a.svg' }))).toEqual({ size: [8, 6], pixel: RED });
-  // Back in the preview, drawn with the preview's code loaded (it loads with the first one), an edit that moves the
-  // error draws the placeholder again, though the image is refused as it was.
-  await treeRow(page, 'README.md').click();
-  await expect(placeholder).toHaveAttribute('title', why);
-  repo.write('a.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6">\n<rect width=8/>\n</svg>\n');
-  await expect(placeholder).toHaveAttribute('title', "Not a well-formed SVG: the value of width on <rect> isn't quoted (line 2)");
-  expect(asked.filter(u => new URL(u).searchParams.get('side') !== 'old')).toEqual([]);
 });
 
 test("a markdown preview draws the repo's SVGs, and a plain folder's SVG opens drawn", async ({ page, folder, revue }) => {

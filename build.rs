@@ -1,7 +1,5 @@
 // Embeds public/ in the binary: writes $OUT_DIR/assets.rs with each file's bytes and an ETag from its size and a
-// content hash, so a copied binary needs nothing else. Cargo reruns this when anything under public/ changes.
-// Dotfiles (editor swap files, .DS_Store) are left out, and a name that isn't UTF-8 stops the build: it couldn't be
-// requested by URL or named in include_bytes! faithfully.
+// content hash. Dotfiles are left out, and a name that isn't UTF-8 stops the build.
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -76,10 +74,9 @@ fn main() {
     commit();
 }
 
-// An HTML page may inline a script from public/: each `<script data-inline="vendor/x.js"></script>` becomes a <script>
-// holding that file's text. That is for a page served to a frame with an opaque origin (a sandbox), which can't load
-// this server's scripts: every response says Cross-Origin-Resource-Policy: same-origin. Returns the page, its scripts'
-// CSP hashes and the files inlined, or None for a page that inlines nothing.
+// Each `<script data-inline="vendor/x.js"></script>` becomes a <script> holding that file's text, for a page served to
+// a sandboxed frame, which CORP keeps from loading this server's scripts. Returns the page, its scripts' CSP hashes
+// and the files inlined, or None for a page that inlines nothing.
 const INLINE_TAG: &str = "<script data-inline=\"";
 
 fn inline_scripts(public: &Path, rel: &str, html: &str) -> Option<(String, String, Vec<String>)> {
@@ -110,7 +107,7 @@ fn inline_scripts(public: &Path, rel: &str, html: &str) -> Option<(String, Strin
     Some((page, hashes.join(" "), used))
 }
 
-// SHA-256 (FIPS 180-4), for the CSP hashes above: written out here, since build.rs takes no dependencies either.
+// SHA-256 (FIPS 180-4), for the CSP hashes, since build.rs takes no dependencies.
 fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
@@ -179,8 +176,7 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-// The hash and the encoding against known answers (FIPS 180-4's examples; RFC 4648's), so a slip in either fails the
-// build rather than every inlined script in the browser.
+// The hash and the encoding against known answers (FIPS 180-4's examples; RFC 4648's).
 fn self_check() {
     let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(hex(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
@@ -195,8 +191,7 @@ fn self_check() {
 }
 
 // The commit the binary was built from, for /api/server: REVUE_COMMIT (short hash, empty outside a git checkout of
-// revue or without git) and REVUE_MODIFIED ("1" when the files that go into the binary differ from that commit).
-// Reruns when HEAD moves (HEAD, refs/heads, packed-refs) or one of those files changes.
+// revue) and REVUE_MODIFIED ("1" when the build inputs differ from that commit).
 const BUILD_INPUTS: &[&str] = &["src", "public", "build.rs", "Cargo.toml", "Cargo.lock"];
 
 fn commit() {
@@ -208,16 +203,14 @@ fn commit() {
     for f in BUILD_INPUTS {
         println!("cargo:rerun-if-changed={}", dir.join(f).display());
     }
-    // Only a checkout of revue itself: sources unpacked inside some other repo (a home folder kept in git, a project
-    // that vendors them) would otherwise report that repo's commit, and as modified.
+    // Only a checkout of revue itself: sources unpacked inside some other repo would otherwise report that repo's commit.
     let own = git(&["rev-parse", "--show-toplevel"])
         .and_then(|top| std::fs::canonicalize(top).ok())
         .is_some_and(|top| std::fs::canonicalize(dir).is_ok_and(|d| d == top));
     let hash = if own { git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default() } else { String::new() };
     if own {
-        // Watched before the first commit too, when there is no hash yet: otherwise a build made then would report no
-        // commit until a build input changed. A path that doesn't exist would make Cargo rerun this on every build, so
-        // only existing ones are named; refs/heads exists from `git init` on, and a first commit adds its branch there.
+        // Watched before the first commit too. A path that doesn't exist would make Cargo rerun this on every build, so
+        // only existing ones are named; refs/heads exists from `git init` on.
         for p in ["HEAD", "refs/heads", "packed-refs"] {
             if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", p]).filter(|p| Path::new(p).exists()) {
                 println!("cargo:rerun-if-changed={path}");

@@ -1,5 +1,5 @@
-// MCP server over stdio (newline-delimited JSON-RPC 2.0), so agents can open revue and point the user at files and
-// lines. It finds or starts one revue server per repo and drives it over HTTP. stdout carries only protocol messages.
+// MCP server over stdio (newline-delimited JSON-RPC 2.0). It finds or starts one revue server per repo and drives
+// it over HTTP. stdout carries only protocol messages.
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -39,9 +39,8 @@ fn remark(st: &State, text: String) {
 }
 
 // ---------------------------------------------------------------- servers
-// The path of this binary, resolved once at startup. When it is replaced on disk (as `cargo install` does), Linux
-// reports the running executable as "<path> (deleted)"; the path itself then names the new binary, which is the one
-// detached servers should run.
+// The path of this binary. Once it is replaced on disk, Linux reports it as "<path> (deleted)"; the path itself then
+// names the new binary, which detached servers should run.
 fn own_exe() -> R<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let s = exe.to_string_lossy();
@@ -51,8 +50,8 @@ fn own_exe() -> R<PathBuf> {
     })
 }
 
-// The root a tool call is about, and whether it is a repo: the work tree's top level of the repo `repo` is in, or the
-// folder itself when it is in none or `git` is false (a plain folder, as `revue --no-git` opens it).
+// The root a tool call is about, and whether it is a repo: the work tree's top level, or the folder itself when it is
+// in none or `git` is false.
 fn repo_root(a: &Value) -> R<(String, bool)> {
     let dir = match a.get("repo").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         Some(r) => std::path::absolute(r).unwrap_or_else(|_| PathBuf::from(r)),
@@ -136,8 +135,7 @@ fn spawn_detached(st: &State, root: &str, git: bool) -> R<Rec> {
         }
         let found = discovery::list_servers().into_iter().find(|e| is_server_for(e, root, git) && e["pid"].as_u64() == Some(pid as u64));
         if let Some(e) = found {
-            // Only reaps it: without a thread nobody waits for it, and once it exits it stays a zombie until this MCP
-            // process exits.
+            // Only reaps it, so it doesn't stay a zombie once it exits.
             let _ = crate::git::spawn(move || {
                 let _ = child.wait();
             });
@@ -170,9 +168,8 @@ const STALE: &str = "changed on disk after it started, so the page may be out of
 // Reuse a server for this repo (ours, or one found through discovery), or start one. `persist` overrides --lifetime
 // for this call: true = detached, false = session. Returns the server and whether it was started now.
 //
-// A server running older code than is on disk (`stale`) is replaced when it's a detached one, which MCP servers own.
-// An in-process session server is this MCP's own code, so only reconnecting the MCP helps; a server started by hand or
-// by another session isn't ours to stop. Those are reused, and the tool output says so.
+// A stale detached server is replaced. A stale in-process server is this MCP's own code, and one started by hand or by
+// another session isn't ours to stop: those are reused, with a remark.
 fn ensure_server(st: &State, root: &str, git: bool, persist: Option<bool>) -> R<(Rec, bool)> {
     let key = (root.to_string(), git);
     let known = st.servers.lock().unwrap().get(&key).cloned();
@@ -245,8 +242,8 @@ fn registered(port: u16, root: &str, pid: u32) -> Option<Value> {
     })
 }
 
-// Ask a detached server to exit. A detached Windows process has no console to send Ctrl+C to, so it is ended outright;
-// the next list_servers() sees the pid is gone and removes its discovery file.
+// Ask a detached server to exit. On Windows it has no console for Ctrl+C, so it is ended outright; list_servers() then
+// removes its discovery file.
 fn terminate(pid: u32) {
     // kill() would take 0 as this process's group, and a pid past pid_t as another group or every process.
     if !discovery::valid_pid(pid as u64) {
@@ -280,8 +277,7 @@ fn js_string(v: &Value) -> String {
     }
 }
 
-// An argument as given, or None when it is missing, null or "", which all mean the default (check_args lets "" through
-// only for string arguments).
+// An argument as given, or None when it is missing, null or "", which all mean the default.
 fn arg<'a>(a: &'a Value, k: &str) -> Option<&'a Value> {
     a.get(k).filter(|v| !v.is_null() && v.as_str() != Some(""))
 }
@@ -404,8 +400,7 @@ fn server_for(st: &State, a: &Value) -> R<(String, bool, (Rec, bool))> {
     Ok((root, git, srv))
 }
 
-// check_args lets mode "folder" through, as revue names a plain folder's view; a repo has no such view, and its server
-// would refuse it only once started, so this says so before one is.
+// check_args lets mode "folder" through; a repo's server would refuse it only once started, so refuse it before.
 fn folder_mode_in_repo(a: &Value, root: &str, git: bool) -> R<()> {
     if git && arg_str(a, "mode") == Some("folder") {
         return Err(format!(r#"mode "folder" is only for a plain folder, and {root} is a git repository; mode must be "working", "commit" or "branch" there"#));
@@ -619,14 +614,13 @@ fn file_view(a: &Value, file: &str, view: &str) -> Map<String, Value> {
     f
 }
 
-// The files the page has a preview view of: hasPreview() in public/app.js (rendered markdown, an SVG drawn, or a mermaid
-// file's diagram).
+// The files the page has a preview view of: keep in step with hasPreview() in public/app.js.
 fn has_preview(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     [".md", ".markdown", ".svg", ".mmd", ".mermaid"].iter().any(|ext| path.ends_with(ext))
 }
 
-// A value as an error message shows it: JSON, cut short so a huge string or array can't flood the caller's context.
+// A value as an error message shows it, cut short so it can't flood the caller's context.
 fn shown(v: &Value) -> String {
     const MAX: usize = 100;
     let s = v.to_string();
@@ -636,7 +630,6 @@ fn shown(v: &Value) -> String {
     }
 }
 
-// "a", "b" or "c".
 fn one_of(values: &[String]) -> String {
     match values.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
@@ -666,11 +659,9 @@ fn type_name(t: &str) -> String {
     }
 }
 
-// Every argument must be one the tool's schema names, of the schema's type, within its minimum and maximum and among
-// its enum's values. Unchecked, a wrong one quietly meant the default (view "bogus" showed the diff, git "false" opened
-// the repo, show "false" moved the browser, limit "50" listed 30) or was ignored (a misspelled "veiw"). Read from the
-// schemas, so a new argument is checked too. Missing and null mean the default, and so does "" for a string argument,
-// as arg and put read them; "" for a boolean or a number is of the wrong type.
+// Every argument must be one the tool's schema names, of its type, within its minimum and maximum and among its enum's
+// values; unchecked, a wrong one quietly meant the default or was ignored. Missing and null mean the default, and so
+// does "" for a string argument; "" for a boolean or a number is of the wrong type.
 fn check_args(tool: &Value, a: &Value) -> R<()> {
     let empty = Map::new();
     let props = tool["inputSchema"]["properties"].as_object().unwrap_or(&empty);
@@ -682,7 +673,6 @@ fn check_args(tool: &Value, a: &Value) -> R<()> {
     }
     for (k, p) in props {
         let Some(v) = args.get(k).filter(|v| !v.is_null()) else { continue };
-        // A schema's type is one name or a list of them; a value of any of them will do.
         let types: Vec<&str> = match &p["type"] {
             Value::String(t) => vec![t.as_str()],
             Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
@@ -704,8 +694,7 @@ fn check_args(tool: &Value, a: &Value) -> R<()> {
             }
         }
         if let Some(allowed) = p["enum"].as_array() {
-            // revue itself calls a plain folder's one view {mode: "folder"} (/api/navigate's answer, the notes' others),
-            // so an agent may pass it back; the server takes it in a plain folder and refuses it in a repo.
+            // revue itself names a plain folder's view {mode: "folder"}, so an agent may pass it back.
             if allowed.contains(v) || (k == "mode" && v == "folder") {
                 continue;
             }
@@ -1004,8 +993,7 @@ fn run_tool(st: &State, name: &str, a: &Value) -> R<String> {
                 let Some(s) = probe(port, &root, git) else { continue };
                 let pid = discovery::pid_of(&s["pid"]).unwrap_or(0);
                 // Whatever answers on the port only names a pid; only this user's discovery file for the same port and
-                // root, written by that very process, vouches for it. A detached server that died without cleaning up
-                // leaves its port free for any local process to bind and claim to be it.
+                // root vouches for it, since any local process can take a dead server's port.
                 let Some(entry) = registered(port, &root, pid) else {
                     return Ok(format!(
                         "Port {port} answers as the revue server for {root} (pid {pid}), but no server with that pid is registered for it; not stopping anything."
@@ -1058,8 +1046,7 @@ fn reply(out: &Mutex<std::io::Stdout>, id: &Value, res: Result<Value, (i64, Stri
     send(out, m);
 }
 
-// Protocol versions this server speaks, newest first. A client asking for one of them gets it; any other request
-// gets the newest, and the client decides whether it can work with that.
+// Protocol versions this server speaks, newest first. Any other request gets the newest.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 fn negotiate(asked: Option<&str>) -> &'static str {
@@ -1125,7 +1112,7 @@ pub fn run(opts: Opts) -> ! {
                 continue;
             }
         };
-        // MCP 2025-06-18 dropped JSON-RPC batching (2025-03-26 had it), and no client we know of sends batches.
+        // MCP 2025-06-18 dropped JSON-RPC batching.
         if msg.is_array() {
             reply(&out, &Value::Null, Err((-32600, "invalid request: batches are not supported; send one message per line".into())));
             continue;

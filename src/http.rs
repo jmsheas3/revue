@@ -1,5 +1,5 @@
-// Just enough HTTP/1.1 for a local server and its MCP client: requests with keep-alive, Content-Length or chunked
-// bodies, and responses with a length (or chunked, for server-sent events). No TLS, no pipelining tricks.
+// Just enough HTTP/1.1 for a local server and its MCP client: keep-alive, Content-Length or chunked bodies, and
+// chunked responses for server-sent events.
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 const MAX_HEAD: usize = 64 * 1024;
 // Larger bodies are refused outright; the JSON endpoints allow less (see Request::json).
 const MAX_BODY: usize = 1024 * 1024;
-// How long a connection may sit idle between requests, and how long one request (head and body) may take to arrive
-// once it has started, so a client trickling bytes can't hold a thread forever.
+// How long a connection may sit idle between requests, and how long one request may take to arrive once started, so a
+// client trickling bytes can't hold a thread.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -319,9 +319,8 @@ fn date() -> String {
     format!("{wd}, {d:02} {mon} {y} {h:02}:{m:02}:{s:02} GMT")
 }
 
-// Everything the server sends is for revue's own page. Cross-Origin-Resource-Policy has the browser refuse to hand any
-// of it to a page on another origin, whatever kind of load that page tries (an image, which browsers otherwise let any
-// page load and measure, a script, a stylesheet), and it goes on every answer, errors and the event stream included.
+// Cross-Origin-Resource-Policy keeps a page on another origin from loading any answer by any means (an image would
+// otherwise be loadable and measurable). It goes on every answer, errors and the event stream included.
 const CORP: &str = "cross-origin-resource-policy: same-origin\r\n";
 
 pub fn write_response(w: &mut impl Write, res: &Response, head_only: bool, keep_alive: bool) -> io::Result<()> {
@@ -366,8 +365,8 @@ pub struct ClientResponse {
     pub body: String,
 }
 
-// The most of an answer the client takes. Whatever answers on the port (a revue server, or once one has exited, any
-// local program) can claim any length, so a body is never allocated up front, only read as it arrives, up to this.
+// The most of an answer the client takes. Once a server has exited, any local program may answer on its port and claim
+// any length, so a body is only read as it arrives, up to this.
 const MAX_RESPONSE: usize = 256 * 1024 * 1024;
 
 fn too_large() -> io::Error {
@@ -493,8 +492,8 @@ mod tests {
         r.map(|r| r.body)
     }
 
-    // Whatever answers on the port can claim any length: the client must neither allocate it up front (a huge
-    // Content-Length aborted revue mcp) nor overflow adding a chunk's size (which panicked its worker thread).
+    // Whatever answers on the port can claim any length: the client must neither allocate it up front nor overflow
+    // adding a chunk's size.
     #[test]
     fn the_client_refuses_lengths_it_would_have_to_trust() {
         assert_eq!(get(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").unwrap(), "{}");

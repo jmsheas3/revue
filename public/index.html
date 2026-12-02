@@ -46,34 +46,38 @@
     <button id="keys-btn" class="icon-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="keys-panel" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
     <div id="keys-panel" class="popover" role="dialog" aria-label="Keyboard shortcuts" tabindex="-1" hidden>
       <!-- .repo-only and .folder-only rows show only in a repo or only in a plain folder (style.css, .plain-folder) -->
+      <!-- shortcuts: panel -->
       <h3>Navigate</h3>
       <dl>
         <dt class="repo-only"><kbd>j</kbd> <kbd>k</kbd> <span class="muted">or</span> <kbd>n</kbd> <kbd>p</kbd></dt><dd class="repo-only">next / previous changed file</dd>
         <dt class="folder-only"><kbd>j</kbd> <kbd>k</kbd> <span class="muted">or</span> <kbd>n</kbd> <kbd>p</kbd></dt><dd class="folder-only">next / previous file</dd>
-        <dt class="repo-only"><kbd>Esc</kbd></dt><dd class="repo-only">all changes</dd>
-        <dt class="folder-only"><kbd>Esc</kbd></dt><dd class="folder-only">the folder's README</dd>
+        <dt class="repo-only"><kbd>Esc</kbd></dt><dd class="repo-only">back to all changes</dd>
+        <dt class="folder-only"><kbd>Esc</kbd></dt><dd class="folder-only">back to the folder's README</dd>
         <dt><kbd>/</kbd></dt><dd>filter files</dd>
-        <dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+click</dt><dd>go to definition (browser Back returns)</dd>
+        <dt class="repo-only"><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+click</dt><dd class="repo-only">go to definition (browser Back returns)</dd>
+        <dt class="folder-only"><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+click</dt><dd class="folder-only">go to a definition among the folder's files</dd>
       </dl>
       <h3><span class="repo-only">File tree and commit list</span><span class="folder-only">File tree</span></h3>
       <dl>
         <dt><kbd>Tab</kbd></dt><dd>move into the list</dd>
         <dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>previous / next row</dd>
-        <dt><kbd>→</kbd> <kbd>←</kbd></dt><dd>open / close a folder; <kbd>←</kbd> on a file or a closed folder moves up to its parent folder</dd>
+        <dt><kbd>→</kbd></dt><dd>open a folder</dd>
+        <dt><kbd>←</kbd></dt><dd>close a folder; on a file or a closed folder, move up to its parent folder</dd>
         <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>first / last row</dd>
         <dt class="repo-only"><kbd>Enter</kbd> <kbd>Space</kbd></dt><dd class="repo-only">open the row</dd>
         <dt class="folder-only"><kbd>Enter</kbd> <kbd>Space</kbd></dt><dd class="folder-only">open the row; on a folder, also show its README</dd>
       </dl>
       <h3>View</h3>
       <dl>
-        <dt class="repo-only"><kbd>f</kbd></dt><dd class="repo-only">diff → file → preview, image or diagram</dd>
+        <dt class="repo-only"><kbd>f</kbd></dt><dd class="repo-only">diff → file → preview (markdown), image (SVG) or diagram (Mermaid)</dd>
         <dt class="folder-only"><kbd>f</kbd></dt><dd class="folder-only">file ↔ preview (markdown), image (SVG) or diagram (Mermaid)</dd>
         <dt class="repo-only"><kbd>s</kbd></dt><dd class="repo-only">split / unified</dd>
         <dt><kbd>w</kbd></dt><dd>wrap long lines / scroll sideways</dd>
         <dt class="repo-only"><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd class="repo-only">Changes / History / Branch</dd>
         <dt><kbd>r</kbd></dt><dd>refresh</dd>
-        <dt><kbd>?</kbd></dt><dd>show or hide this list</dd>
+        <dt><kbd>?</kbd></dt><dd>show or hide the shortcut list</dd>
       </dl>
+      <!-- /shortcuts -->
     </div>
   </div>
   <div id="theme">

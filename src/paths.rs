@@ -33,8 +33,8 @@ pub fn check_path(root: &Path, p: Option<&str>) -> Result<String> {
 }
 
 // check_path only looks at the path as written, but working-tree reads follow symlinks, so a link in the repo could
-// point anywhere. Returns the real path of root/p, or None when it resolves outside the real repo root. Errors (like a
-// read would) when the path doesn't exist. Committed revisions store links as blobs, so only working-tree reads need this.
+// point anywhere. Returns the real path of root/p, or None when it resolves outside the real repo root. Committed
+// revisions store links as blobs, so only working-tree reads need this.
 pub fn real_in_repo(root: &Path, p: &str) -> std::io::Result<Option<PathBuf>> {
     static REAL_ROOTS: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
     let top = {
