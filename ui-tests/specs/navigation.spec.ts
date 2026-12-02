@@ -4,11 +4,31 @@
 // lines (highlighted with .target and scrolled to just below the sticky file header).
 import {
   test, expect, lines, modeTab, overviewTitle, treeRow, commitList, viewLabel, targetRows, focusMain, reload,
-  recordRequests, sectionPaths, reEsc, hold, section, addedLines, recordEvents, type Repo, type Server,
+  recordRequests, sectionPaths, reEsc, hold, holdCommitList, overtake, section, addedLines, recordEvents, type Repo,
+  type Server,
 } from '../fixtures';
-import type { Page, Request } from '@playwright/test';
+import type { Page } from '@playwright/test';
 
-// `s` as a regular expression that matches only itself.
+// feature is checked out: c.txt and d.txt against main, only d.txt against older.
+function featureRepo(repo: Repo) {
+  repo.write('a.txt', lines(5));
+  repo.commit('base');
+  repo.switch('feature', true);
+  repo.write('c.txt', 'feature line\n');
+  repo.commit('feature work');
+  repo.branch('older');
+  repo.write('d.txt', 'more feature\n');
+  repo.commit('more feature work');
+}
+
+// Presses r, which draws the view again (and with it anything still left to draw), and waits until the overview it
+// showed is replaced.
+async function redraw(page: Page) {
+  const shown = await page.locator('#main .overview-head').elementHandle();
+  await focusMain(page);
+  await page.keyboard.press('r');
+  await expect.poll(() => shown!.evaluate(el => el.isConnected)).toBe(false);
+}
 
 // Records whether an overview (its head or a file section) was ever put into #main, from before the page's own
 // scripts run. resetOverviewSeen starts over, for a check that covers only what happens after it.
@@ -400,27 +420,9 @@ test.describe('browser Back', () => {
     await expect(modeTab(page, 'History')).toHaveAttribute('aria-current', 'page');
     await expect(viewLabel(page)).toHaveText('a.txt');
 
-    // Hold the tree that Back's mode change loads until a live update's newer tree load has been answered, so the
-    // live update's refresh is the one that draws.
-    const workingTrees: Request[] = [];
-    page.on('request', r => {
-      const u = new URL(r.url());
-      if (u.pathname === '/api/tree' && u.searchParams.get('mode') === 'working') workingTrees.push(r);
-    });
-    let release!: () => void;
-    const held = new Promise<void>(r => { release = r; });
-    let holding = true;
-    await page.route(u => u.pathname === '/api/tree' && u.searchParams.get('mode') === 'working', async route => {
-      if (holding) { holding = false; await held; }
-      await route.continue();
-    });
-    await page.goBack();
-    await expect.poll(() => workingTrees.length).toBe(1);
-    repo.branch('other'); // a ref change: a `git` live update, which refreshes the tree
-    // (The watcher may report the ref change in more than one message, so there can be more than one.)
-    await expect.poll(() => workingTrees.length).toBeGreaterThanOrEqual(2);
-    await Promise.all(workingTrees.slice(1).map(r => r.response()));
-    release();
+    // The tree that Back's mode change loads is held until a live update's newer tree load has been answered.
+    await overtake(page, u => u.pathname === '/api/tree' && u.searchParams.get('mode') === 'working',
+      () => page.goBack(), () => repo.branch('other'));
 
     await expect(viewLabel(page)).toHaveText('a.txt');
     await expect(targetRows(page)).toHaveAttribute('data-n', '5');
@@ -475,15 +477,7 @@ const holdTree = (page: Page, match: (u: URL) => boolean) => hold(page, u => u.p
 // doesn't come back.
 test.describe('a view still loading', () => {
   test('a file picked while a base change loads stays open', async ({ page, repo, revue }) => {
-    // feature is checked out: c.txt and d.txt against main, only d.txt against older.
-    repo.write('a.txt', lines(5));
-    repo.commit('base');
-    repo.switch('feature', true);
-    repo.write('c.txt', 'feature line\n');
-    repo.commit('feature work');
-    repo.branch('older');
-    repo.write('d.txt', 'more feature\n');
-    repo.commit('more feature work');
+    featureRepo(repo);
     const s = await revue.start();
     await s.open(page, 'mode=branch');
     await expect(overviewTitle(page)).toHaveText('feature vs main');
@@ -509,15 +503,7 @@ test.describe('a view still loading', () => {
   // is held until the event stream is open: one that came in before would be loaded once more after the start
   // (connectEvents), for the base picked by then, and not held.
   test('the tree of the view shown is built even when another view is asked for before it is painted', async ({ page, repo, revue }) => {
-    // feature is checked out: c.txt and d.txt against main, only d.txt against older.
-    repo.write('a.txt', lines(5));
-    repo.commit('base');
-    repo.switch('feature', true);
-    repo.write('c.txt', 'feature line\n');
-    repo.commit('feature work');
-    repo.branch('older');
-    repo.write('d.txt', 'more feature\n');
-    repo.commit('more feature work');
+    featureRepo(repo);
     const s = await revue.start();
     await page.addInitScript(() => {
       new MutationObserver((_, observer) => {
@@ -642,39 +628,41 @@ test.describe('a view still loading', () => {
     await tree.answered();
     await page.waitForTimeout(500);
   }
+  // The page shows `file` of commit `ref`, with `text` in its diff.
+  async function expectFile(page: Page, ref: string, file: string, text: string) {
+    await expect(viewLabel(page)).toHaveText(file);
+    await expect(page.locator('#main table.code')).toContainText(text);
+    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${ref}&file=${reEsc(file)}$`));
+  }
 
-  test('a link to another commit replaces a link still loading in History', async ({ page, repo, revue }) => {
-    const { B, tree } = await linkHeld(page, repo, revue);
-    await setHash(page, `mode=commit&ref=${B}`);
-    await expect(overviewTitle(page)).toHaveText('touch y');
-    await releaseHeld(page, tree);
+  // Another commit's overview, asked for by a link, an agent or a pick from the commit list, replaces the link: its file
+  // isn't opened once the link's tree is in.
+  const toB: [string, (page: Page, s: Server, B: string) => Promise<unknown>][] = [
+    ['a link to another commit', (page, _, B) => setHash(page, `mode=commit&ref=${B}`)],
+    ['agent navigation', (_, s, B) => s.navigate({ mode: 'commit', ref: B })],
+    ['a commit picked from the list', page => commitList(page).getByRole('option', { name: /^touch y/ }).click()],
+  ];
+  for (const [how, go] of toB) {
+    test(`${how} replaces a link still loading in History`, async ({ page, repo, revue }) => {
+      const { s, B, tree } = await linkHeld(page, repo, revue);
+      await go(page, s, B);
+      await expect(overviewTitle(page)).toHaveText('touch y');
+      await releaseHeld(page, tree);
 
-    await expect(viewLabel(page)).toHaveText('All changes · 1 file');
-    await expect(overviewTitle(page)).toHaveText('touch y');
-    await expect.poll(() => sectionPaths(page)).toEqual(['y.txt']);
-    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}$`));
-  });
+      await expect(viewLabel(page)).toHaveText('All changes · 1 file');
+      await expect(overviewTitle(page)).toHaveText('touch y');
+      await expect.poll(() => sectionPaths(page)).toEqual(['y.txt']);
+      await expect(commitList(page).getByRole('option', { name: /^touch y/ })).toHaveAttribute('aria-selected', 'true');
+      await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}$`));
+    });
+  }
 
   test('a link to another commit\'s file replaces a link still loading in History', async ({ page, repo, revue }) => {
     const { B, tree } = await linkHeld(page, repo, revue);
     await setHash(page, `mode=commit&ref=${B}&file=y.txt`);
     await expect(viewLabel(page)).toHaveText('y.txt');
     await releaseHeld(page, tree);
-
-    await expect(viewLabel(page)).toHaveText('y.txt');
-    await expect(page.locator('#main table.code')).toContainText('y2');
-    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}&file=y\\.txt$`));
-  });
-
-  test('agent navigation replaces a link still loading in History', async ({ page, repo, revue }) => {
-    const { s, B, tree } = await linkHeld(page, repo, revue);
-    await s.navigate({ mode: 'commit', ref: B });
-    await expect(overviewTitle(page)).toHaveText('touch y');
-    await releaseHeld(page, tree);
-
-    await expect(viewLabel(page)).toHaveText('All changes · 1 file');
-    await expect(overviewTitle(page)).toHaveText('touch y');
-    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}$`));
+    await expectFile(page, B, 'y.txt', 'y2');
   });
 
   test('browser Back replaces a link still loading in History', async ({ page, repo, revue }) => {
@@ -685,10 +673,7 @@ test.describe('a view still loading', () => {
     await back;
     await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${C}&file=z\\.txt$`));
     await releaseHeld(page, tree);
-
-    await expect(viewLabel(page)).toHaveText('z.txt');
-    await expect(page.locator('#main table.code')).toContainText('z2');
-    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${C}&file=z\\.txt$`));
+    await expectFile(page, C, 'z.txt', 'z2');
   });
 
   test('browser Forward replaces a Back still loading in History', async ({ page, repo, revue }) => {
@@ -707,10 +692,7 @@ test.describe('a view still loading', () => {
     await forward;
     await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${C}&file=z\\.txt$`));
     await releaseHeld(page, tree);
-
-    await expect(viewLabel(page)).toHaveText('z.txt');
-    await expect(page.locator('#main table.code')).toContainText('z2');
-    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${C}&file=z\\.txt$`));
+    await expectFile(page, C, 'z.txt', 'z2');
   });
 
   test('a mode key replaces a link still loading in History', async ({ page, repo, revue }) => {
@@ -742,18 +724,6 @@ test.describe('a view still loading', () => {
     await expect(commitList(page).getByRole('option', { name: /^add x/ })).toHaveAttribute('aria-selected', 'true');
   });
 
-  test('a commit picked while a link loads in History is shown without the link\'s file', async ({ page, repo, revue }) => {
-    const { B, tree } = await linkHeld(page, repo, revue);
-    await commitList(page).getByRole('option', { name: /^touch y/ }).click();
-    await expect(overviewTitle(page)).toHaveText('touch y');
-    await releaseHeld(page, tree);
-
-    await expect(viewLabel(page)).toHaveText('All changes · 1 file');
-    await expect(overviewTitle(page)).toHaveText('touch y');
-    await expect(commitList(page).getByRole('option', { name: /^touch y/ })).toHaveAttribute('aria-selected', 'true');
-    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}$`));
-  });
-
   // The mode change to History waits for the commit list (held here) before it draws; a link in History meanwhile is
   // drawn first. The mode change's file mustn't be opened when the list comes in (with its tree already in), or be left
   // for the next refresh (r) to open (with its tree held too, and dropped when it comes in after the link's).
@@ -763,7 +733,7 @@ test.describe('a view still loading', () => {
       const s = await revue.start();
       await s.open(page);
       // The list's pages; a single commit (limit=1) is how a linked commit is looked up.
-      const log = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+      const log = await holdCommitList(page);
       const tree = held === 'list and tree' ? await holdTree(page, treeFor(A)) : null;
       const treeA = treeAnswer(page, A);
       await setHash(page, `mode=commit&ref=${A}&file=x.txt`);
@@ -779,10 +749,7 @@ test.describe('a view still loading', () => {
       await expect(commitList(page).getByRole('option', { name: /^touch y/ })).toHaveAttribute('aria-selected', 'true');
 
       // r draws the view again, and with it anything still left to draw.
-      const shown = await page.locator('#main .overview-head').elementHandle();
-      await focusMain(page);
-      await page.keyboard.press('r');
-      await expect.poll(() => shown!.evaluate(el => el.isConnected)).toBe(false);
+      await redraw(page);
       await expect(viewLabel(page)).toHaveText('All changes · 1 file');
       await expect(overviewTitle(page)).toHaveText('touch y');
       await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}$`));
@@ -807,7 +774,7 @@ test.describe('a view still loading', () => {
     await page.keyboard.press('1');
     await expect(page.getByRole('heading', { name: 'No uncommitted changes on main' })).toBeVisible();
 
-    const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+    const list = await holdCommitList(page);
     await page.keyboard.press('2');
     await list.held;
     await setHash(page, `mode=commit&ref=${X}`);
@@ -820,10 +787,7 @@ test.describe('a view still loading', () => {
     await expect(linked).toHaveAttribute('aria-selected', 'true');
     await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${X}$`));
     // r draws the view again, and with it anything still left to draw.
-    const shown = await page.locator('#main .overview-head').elementHandle();
-    await focusMain(page);
-    await page.keyboard.press('r');
-    await expect.poll(() => shown!.evaluate(el => el.isConnected)).toBe(false);
+    await redraw(page);
     await expect(overviewTitle(page)).toHaveText('side X');
     await expect(page.locator('#main .section')).toHaveAttribute('data-path', 's.txt');
     await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${X}$`));
@@ -838,10 +802,7 @@ test.describe('a view still loading', () => {
     await update;
     await expect(viewLabel(page)).toHaveText('x.txt');
     await releaseHeld(page, tree);
-
-    await expect(viewLabel(page)).toHaveText('x.txt');
-    await expect(page.locator('#main table.code')).toContainText('x1');
-    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${A}&file=x\\.txt$`));
+    await expectFile(page, A, 'x.txt', 'x1');
     await expect(commitList(page).getByRole('option', { name: /^add x/ })).toHaveAttribute('aria-selected', 'true');
   });
 
@@ -857,7 +818,7 @@ test.describe('a view still loading', () => {
     const update = await holdTree(page, u => u.searchParams.get('mode') === 'working');
     repo.write('v.txt', 'v\n'); // a live update, which loads Changes' tree again
     await update.held;
-    const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+    const list = await holdCommitList(page);
     await focusMain(page);
     await page.keyboard.press('2');
     await list.held;
@@ -883,7 +844,7 @@ test.describe('a view still loading', () => {
     await s.open(page);
     await expect(overviewTitle(page)).toHaveText('Uncommitted changes');
     const messages = await recordEvents(page);
-    const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1', { answer: true });
+    const list = await holdCommitList(page, { answer: true });
     const tip = treeAnswer(page, 'HEAD');
     await focusMain(page);
     await page.keyboard.press('2');
@@ -932,10 +893,7 @@ test.describe('a view still loading', () => {
     await lookupA.answered();
 
     // r draws the title again from the commit the page holds for the URL's.
-    const shown = await page.locator('#main .overview-head').elementHandle();
-    await focusMain(page);
-    await page.keyboard.press('r');
-    await expect.poll(() => shown!.evaluate(el => el.isConnected)).toBe(false);
+    await redraw(page);
     await expect(overviewTitle(page)).toHaveText('side B');
     await expect(page.locator('#main .overview-head .meta code')).toHaveText(B.slice(0, 7));
     await expect(linked).toHaveAttribute('data-sha', B);
@@ -946,18 +904,6 @@ test.describe('a view still loading', () => {
     await expect(addedLines(section(page, 's.txt'))).toHaveText(['B']);
     await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}$`));
   });
-
-  // feature is checked out: c.txt and d.txt against main, only d.txt against older.
-  function featureRepo(repo: Repo) {
-    repo.write('a.txt', lines(5));
-    repo.commit('base');
-    repo.switch('feature', true);
-    repo.write('c.txt', 'feature line\n');
-    repo.commit('feature work');
-    repo.branch('older');
-    repo.write('d.txt', 'more feature\n');
-    repo.commit('more feature work');
-  }
 
   // Branch mode without a base compares with /api/info's default base, so while the page loads such a view waits for
   // it, as a mode change does. Back or a hash change within Branch mode used to draw "Choose a base branch" at once and
@@ -1124,20 +1070,24 @@ test.describe('a view still loading', () => {
     await expect(page.locator('#live-label')).toHaveText('Live');
     treeC.release();
     await expect(page.locator('#notes-next')).toHaveText(/^1 note(?!s)/); // C's tree is in, with its note
+    await pickBWhileHeld(page, B, info, 'z.txt');
+  });
+
+  // Picks B (touch y) from the commit list, holding its tree, and lets `held` through: `gone`, the file of the commit
+  // the page loaded before, isn't drawn meanwhile, and B is drawn once its tree is in.
+  async function pickBWhileHeld(page: Page, B: string, held: { release(): void; answered(): Promise<unknown> }, gone: string) {
     const treeB = await holdTree(page, treeFor(B));
     await commitList(page).getByRole('option', { name: /^touch y/ }).click();
     await treeB.held;
-    info.release();
-    await info.answered();
-    await page.waitForTimeout(500);
-    await expect(section(page, 'z.txt')).toHaveCount(0);
+    await releaseHeld(page, held);
+    await expect(section(page, gone)).toHaveCount(0);
 
     treeB.release();
     await expect(overviewTitle(page)).toHaveText('touch y');
     await expect.poll(() => sectionPaths(page)).toEqual(['y.txt']);
     await expect(commitList(page).getByRole('option', { name: /^touch y/ })).toHaveAttribute('aria-selected', 'true');
     await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}$`));
-  });
+  }
 
   // The same once the page is up: a link to a commit in History loads its tree before the commit list (held here), and
   // the list from the last visit is still there to pick from meanwhile.
@@ -1151,23 +1101,11 @@ test.describe('a view still loading', () => {
     await page.keyboard.press('1');
     await expect(overviewTitle(page)).toHaveText('Uncommitted changes');
 
-    const list = await hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1');
+    const list = await holdCommitList(page);
     await setHash(page, `mode=commit&ref=${A}`);
     await list.held;
     await expect(page.locator('#notes-next')).toHaveText(/^1 note(?!s)/); // A's tree is in, with its note
-    const treeB = await holdTree(page, treeFor(B));
-    await commitList(page).getByRole('option', { name: /^touch y/ }).click();
-    await treeB.held;
-    list.release();
-    await list.answered();
-    await page.waitForTimeout(500);
-    await expect(section(page, 'x.txt')).toHaveCount(0);
-
-    treeB.release();
-    await expect(overviewTitle(page)).toHaveText('touch y');
-    await expect.poll(() => sectionPaths(page)).toEqual(['y.txt']);
-    await expect(commitList(page).getByRole('option', { name: /^touch y/ })).toHaveAttribute('aria-selected', 'true');
-    await expect(page).toHaveURL(new RegExp(`#mode=commit&ref=${B}$`));
+    await pickBWhileHeld(page, B, list, 'x.txt');
   });
 });
 

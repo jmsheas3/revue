@@ -38,8 +38,7 @@ Usage: revue [dir] [--port N] [--no-open] [--no-git] [--notes memory|file] [--id
   -V, --version      print the version and the commit it was built from
   -h, --help         print this help";
 
-// "revue 0.2.0 (1a2b3c4)", with ", modified" when the build had changes not in that commit, and no commit at all when
-// it was built outside a git checkout (build.rs).
+// "revue 0.2.0 (1a2b3c4)", with ", modified" when the build had changes not in that commit (build.rs).
 fn version() -> String {
     let v = env!("CARGO_PKG_VERSION");
     match (env!("REVUE_COMMIT"), env!("REVUE_MODIFIED").is_empty()) {
@@ -115,8 +114,8 @@ fn parse_flags(args: &[String], opts: &mut Opts) -> Result<Vec<String>, String> 
 }
 
 // Exit normally on signals so discovery files are removed. The handler only writes a byte to a pipe (write is
-// async-signal-safe) and a thread does the exit. Nothing is blocked: a blocked mask would be inherited by every process
-// we start (git, the browser), which then couldn't be interrupted or terminated.
+// async-signal-safe) and a thread does the exit. Never block signals instead: children (git, the browser) would inherit
+// the mask and couldn't be interrupted or terminated.
 #[cfg(unix)]
 static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
@@ -153,8 +152,7 @@ fn handle_signals() {
                 }
             }
         });
-        // With no thread to wake, signals keep their default action: they end the process, only without removing
-        // its discovery entry, which list_servers drops once the pid is gone.
+        // With no thread, signals keep their default action; list_servers drops the stale entry once the pid is gone.
         if let Err(e) = reader {
             eprintln!("revue: signals not handled: could not start a thread: {e}");
             libc::close(read_fd);
@@ -172,7 +170,7 @@ fn handle_signals() {
     }
 }
 // Windows: Ctrl+C, Ctrl+Break and closing the console. The system runs the handler on a thread of its own, so it can
-// exit through discovery::exit directly; there is no async-signal-safety rule to respect, unlike a Unix handler.
+// exit directly.
 #[cfg(windows)]
 fn handle_signals() {
     unsafe extern "system" fn on_ctrl(_kind: u32) -> windows_sys::core::BOOL {

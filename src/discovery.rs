@@ -52,9 +52,8 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-// A pid from JSON (a discovery entry, or whatever answers on a port), if it can name one process. On Unix, kill() takes
-// 0 as the caller's process group and a negative pid as a group or every process, which is what a pid of 0 or past
-// pid_t's range would become.
+// A pid from JSON, if it can name one process: kill() takes 0 as the caller's process group and a negative pid as a
+// group or every process, which is what 0 or a value past pid_t would become.
 #[cfg(unix)]
 const MAX_PID: u64 = libc::pid_t::MAX as u64;
 #[cfg(not(unix))]
@@ -99,9 +98,8 @@ fn to_json(e: &Entry) -> Value {
     json!({ "root": e.root, "port": e.port, "pid": e.pid, "lifetime": e.lifetime, "notes": e.notes, "started": e.started, "git": e.git })
 }
 
-// Why `d` can't be trusted with discovery files, or None if it can: it must be a real directory (not a link) that
-// we own and nobody else can write to. Without XDG_RUNTIME_DIR the directory is /tmp/revue-<uid>, which another user
-// could have created first and filled with symlinks.
+// Why `d` can't be trusted with discovery files, or None: it must be a real directory we own that nobody else can
+// use. Without XDG_RUNTIME_DIR it is /tmp/revue-<uid>, which another user could have created first.
 #[cfg(unix)]
 pub fn untrusted(d: &Path) -> Option<String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -161,8 +159,8 @@ fn read_no_follow(p: &Path) -> std::io::Result<String> {
     std::io::read_to_string(o.open(p)?)
 }
 
-// Writes the entry into `d` through a temporary file that is never opened through a symlink: any stale file or link
-// at the temporary name is unlinked first, and the new one is created exclusively, readable only by us.
+// Writes through a temporary file that is never opened through a symlink: whatever is at its name is unlinked
+// first, and it is created exclusively, readable only by us.
 fn write_in(d: &Path, entry: &Entry) -> std::io::Result<()> {
     use std::io::Write;
     let file = d.join(file_name(entry));
@@ -204,8 +202,8 @@ pub fn remove(entry: &Entry) {
     }
 }
 
-// Exit the process, removing this process's discovery files first. Several threads may get here at once (a signal and
-// the idle timer, say): the first one cleans up and exits, the others wait for that.
+// Exit, removing this process's discovery files first. If several threads get here at once, the first cleans up and
+// exits and the others wait.
 pub fn exit(code: i32) -> ! {
     static EXITING: AtomicBool = AtomicBool::new(false);
     if EXITING.swap(true, Ordering::SeqCst) {
@@ -319,8 +317,7 @@ mod tests {
         super::Entry { root: "/some/repo".into(), port: 1, pid: std::process::id(), lifetime: "external".into(), notes: "memory".into(), started: 0, git: true }
     }
 
-    // kill(0, …) is the caller's process group and kill(-1, …) every process the user owns, so a pid of 0, or one that
-    // a cast to pid_t turns negative (or a u32 cast turns into 0), never counts as a live server's.
+    // A pid of 0, or one a cast turns negative or into 0, would signal a process group (see valid_pid).
     #[cfg(unix)]
     #[test]
     fn a_pid_that_cant_name_one_process_is_no_servers() {
@@ -364,7 +361,6 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    // A directory other users can write to (as /tmp/revue-<uid> would be if someone else made it first) is refused.
     #[cfg(unix)]
     #[test]
     fn a_directory_others_can_write_to_is_not_trusted() {

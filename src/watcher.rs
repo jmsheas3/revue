@@ -1,12 +1,10 @@
-// Live updates: watch the repo and call on_change (debounced) when anything that could change a view changes.
-// A recursive inotify watch would put a watch on every directory, node_modules and .git/objects included, so on
-// Linux we watch directory by directory with inotify and skip what we don't need; macOS and Windows watch
-// recursively natively (through notify) and we filter events instead.
+// Live updates: call on_change (debounced) when anything that could change a view changes. On Linux we watch
+// directory by directory with inotify and skip what we don't need; macOS and Windows watch recursively (notify) and
+// filter events.
 //
-// Paths are relative to the root. In a linked worktree or a submodule .git is a file and the git directory lives
-// elsewhere; it is watched too, under the same names a normal repo would use: `.git/HEAD`, `.git/index` and
-// `.git/refs/…` for the worktree's own git dir, `.git/@common/…` for the shared one (`git rev-parse
-// --git-common-dir`), so changes there classify the same way.
+// Paths are relative to the root. In a linked worktree or a submodule the git dirs live elsewhere and are watched
+// under the names a normal repo would use (`.git/…` for the worktree's own, `.git/@common/…` for the shared one), so
+// changes there classify the same way.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -21,7 +19,7 @@ const BUILD_DIRS: &[&str] =
     &["node_modules", "target", "dist", "build", "out", ".venv", "venv", "__pycache__", ".next", ".cache", ".gradle", ".tox", "coverage"];
 const GIT_SKIP: &[&str] = &[".git/objects", ".git/logs", ".git/revue", ".git/modules", ".git/worktrees"];
 const DEBOUNCE: Duration = Duration::from_millis(250);
-// Steady activity (a log file written every 100 ms) keeps pushing the debounce back; fire at least this often anyway.
+// Steady activity keeps pushing the debounce back; fire at least this often anyway.
 const MAX_WAIT: Duration = Duration::from_secs(1);
 // The shared git dir of a linked worktree, as seen from the root (see the top of the file).
 const COMMON: &str = ".git/@common";
@@ -46,8 +44,8 @@ fn under<'a>(rel: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
-// What a backend reports: a path that changed (relative to the root; `rename` when something appeared or went away),
-// a change it can't place, lost events (the kernel's queue overflowed), or a failure. Forget is a test hook.
+// What a backend reports. `rename`: something appeared or went away. Overflow: the kernel lost events. Forget is a
+// test hook.
 enum Ev {
     Path { rel: String, rename: bool },
     Unknown { in_git: bool },
@@ -60,10 +58,9 @@ pub struct Watcher {
     inner: Arc<Inner>,
 }
 
-// What is watched. A repo skips what git doesn't need (objects, logs, ignored build folders) and tells git changes
-// apart. A plain folder (see folder.rs) is all files, .git included, every change is "worktree", and when its listing
-// was cut short only the folders it reached are watched (`only`), so a huge folder doesn't use up inotify watches on
-// files it never lists.
+// A repo skips what git doesn't need and tells git changes apart. A plain folder watches everything, every change
+// is "worktree", and when its listing was cut short only the folders it reached are watched (`only`), so a huge
+// folder doesn't use up inotify watches.
 pub enum Scope {
     Repo,
     Folder { only: Option<HashSet<String>> },
@@ -71,9 +68,7 @@ pub enum Scope {
 
 struct Inner {
     root: PathBuf,
-    // A plain folder: nothing is skipped and nothing counts as a git change (see Scope).
     folder: bool,
-    // A plain folder's listing was cut short: only these folders are watched, and changes elsewhere go unseen.
     only: Option<HashSet<String>>,
     // The git dirs outside the root, in a linked worktree or a submodule (None in a normal repo).
     git_dir: Option<PathBuf>,
@@ -90,15 +85,12 @@ struct Inner {
     // Changes seen so far, counted as they arrive rather than after the debounce (see changes_seen).
     seen: AtomicU64,
     // Events sent to run() that it hasn't handled yet (an Arc, so notify's callback can count without holding Inner).
-    // Counted only in debug builds (COUNT_UNSENT).
     queued: Arc<AtomicUsize>,
-    // run() holds changes it hasn't reported: from the first one after a report until on_change has returned. Kept only
-    // in debug builds (COUNT_UNSENT).
+    // run() holds changes it hasn't reported, until on_change has returned.
     held: AtomicBool,
 }
 
-// Whether `queued` and `held` are kept, which only `unsent` reads, for the tests (GET /api/debug exists only in debug
-// builds): a release build doesn't count every event twice for nothing.
+// Whether `queued` and `held` are kept: only `unsent` reads them, for the tests, so release builds skip the counting.
 const COUNT_UNSENT: bool = cfg!(debug_assertions);
 
 impl Watcher {
@@ -106,25 +98,21 @@ impl Watcher {
         self.inner.close();
     }
 
-    // Whether every change to the repo reaches us: false once live updates are off (failed or closed), when out of
-    // inotify watches, or when the git dir couldn't be found to watch. Callers that rely on change counts (the
-    // response cache) fall back to expiring what they keep.
+    // Whether every change reaches us: false once live updates are off, when out of inotify watches, or when the git
+    // dir couldn't be found. Callers that rely on change counts (the response cache) then expire what they keep.
     pub fn sees_all(&self) -> bool {
         let i = &self.inner;
         !i.closed.load(Ordering::SeqCst) && !i.degraded.load(Ordering::SeqCst) && i.sees_git() && i.only.is_none()
     }
 
-    // Whether live updates are on at all: false once the watcher failed or was closed.
     pub fn running(&self) -> bool {
         !self.inner.closed.load(Ordering::SeqCst)
     }
 
-    // A version of "how much has changed", so something remembered can be dropped the moment a file changes
-    // instead of 250 ms later, when on_change runs. It moves as soon as the kernel has queued an event (Linux: the
-    // reader counts events before it hands them on, and changes still waiting to be read count too), and it never
-    // returns to a value it had before a change. Pending first, then the count: the other way round, the reader could
-    // take and count an event in between, and a request right after an edit would get the count from before it with
-    // nothing pending, which is the version of the answer from before the edit.
+    // A version of "how much has changed", so something remembered can be dropped the moment a file changes instead
+    // of when on_change runs. It moves as soon as the kernel has queued an event and never returns to an earlier
+    // value. Pending first, then the count: the other way round, the reader could take and count an event in between,
+    // and a request right after an edit would get the version from before it.
     pub fn changes_seen(&self) -> u64 {
         let pending = self.inner.pending();
         #[cfg(target_os = "linux")]
@@ -133,12 +121,10 @@ impl Watcher {
         seen * 2 + u64::from(pending)
     }
 
-    // Whether changes are waiting to be reported, for tests (GET /api/debug): queued in the kernel or being read
-    // (Linux), sent on to run() and not handled yet, or held for the debounce until on_change has returned. A change
-    // is marked at each stage before the stage before it lets go, and the stages are asked in the order changes move
-    // through them, so one can't slip past unseen. False means on_change has been called for every change so far,
-    // except on macOS and Windows for one the OS hasn't handed to notify yet, which can't be seen. Debug builds only
-    // (COUNT_UNSENT): a release build sees only what the kernel has queued.
+    // Whether changes are waiting to be reported, for tests: queued in the kernel or being read (Linux), sent to run()
+    // and not handled yet, or held for the debounce. A change is marked at each stage before the previous one lets go,
+    // and the stages are asked in order, so one can't slip past unseen. On macOS and Windows a change the OS hasn't
+    // handed to notify yet can't be seen. Debug builds only (COUNT_UNSENT).
     pub fn unsent(&self) -> bool {
         let i = &self.inner;
         !i.closed.load(Ordering::SeqCst) && (i.pending() || i.queued.load(Ordering::SeqCst) > 0 || i.held.load(Ordering::SeqCst))
@@ -149,17 +135,15 @@ impl Watcher {
         self.inner.dirs()
     }
 
-    // Report a failure as if the backend had, for tests.
+    // Test hooks: a backend failure, a queue overflow, and losing the watches under `rel` unnoticed.
     pub fn inject_error(&self, msg: &str) {
         self.inject(Ev::Fail(msg.to_string()));
     }
 
-    // Report lost events as if the kernel's queue had overflowed, for tests.
     pub fn inject_overflow(&self) {
         self.inject(Ev::Overflow);
     }
 
-    // Stop watching `rel` and everything under it without the watcher noticing, as lost events would, for tests.
     pub fn forget(&self, rel: &str) {
         self.inject(Ev::Forget(rel.to_string()));
     }
@@ -201,7 +185,6 @@ impl Inner {
         self.close();
     }
 
-    // The git dir is watched: it's inside the root, or it was found and watched outside it.
     fn sees_git(&self) -> bool {
         self.folder || self.git_dir.is_some() || self.root.join(".git").is_dir()
     }
@@ -231,8 +214,7 @@ impl Inner {
         self.root.join(rel)
     }
 
-    // Outside the root only the git dirs themselves and their refs are watched, not objects, logs or worktrees. A
-    // plain folder whose listing was cut short watches only the folders it reached.
+    // Outside the root only the git dirs themselves and their refs are watched.
     #[cfg(target_os = "linux")]
     fn watchable(&self, rel: &str) -> bool {
         if let Some(only) = &self.only {
@@ -287,8 +269,7 @@ impl Inner {
         ignored && git_allow(&self.root, &["ls-files", "-z", "--", rel], &[0]).map(|s| s.is_empty()).unwrap_or(false)
     }
 
-    // What git ignores or tracks changed: ask again about every build-like folder seen so far, and start or stop
-    // watching the ones whose answer changed (`git add -f target/x`, a new .gitignore line).
+    // What git ignores or tracks changed: ask again about every build-like folder seen so far.
     fn recheck_skips(self: &Arc<Self>) {
         let known: Vec<(String, bool)> = self.skip_cache.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
         for (rel, was) in known {
@@ -300,7 +281,6 @@ impl Inner {
         }
     }
 
-    // Is a changed path a skipped file, or inside (or itself) a skipped directory?
     fn skipped(&self, rel: &str) -> bool {
         if skip_file(rel) {
             return true;
@@ -320,8 +300,8 @@ impl Inner {
     }
 }
 
-// The git dirs of a linked worktree or a submodule, where .git is a file: the worktree's own, and the shared one when
-// it differs. None when .git is a directory (a normal repo watches it as part of the tree) or git can't say.
+// The git dirs of a linked worktree or a submodule (its own, and the shared one when it differs). None when .git is a
+// directory or git can't say.
 fn outside_git_dirs(root: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     if root.join(".git").is_dir() {
         return (None, None);
@@ -334,10 +314,10 @@ fn outside_git_dirs(root: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     (git_dir, common)
 }
 
-// on_change gets "git" when anything under .git/ (refs, HEAD, packed-refs, ...) changed in the debounce window, else
-// "worktree", so views of commits only can skip edits to working files. The index counts as the working tree: only
-// the working view reads it, and `git diff` rewrites it after files are touched. If the git dir can't be found (so it
-// isn't watched), every change is reported as "git", so commit views still refresh.
+// on_change gets "git" when anything under .git/ changed in the debounce window, else "worktree", so commit views can
+// skip working-file edits. The index counts as the working tree: only the working view reads it, and `git diff`
+// rewrites it after files are touched. If the git dir isn't watched, every change is "git" so commit views still
+// refresh.
 pub fn start(root: &Path, scope: Scope, on_change: impl Fn(&'static str) + Send + 'static) -> Watcher {
     let (tx, rx) = mpsc::channel();
     let (folder, only) = match scope {
@@ -375,7 +355,6 @@ pub fn start(root: &Path, scope: Scope, on_change: impl Fn(&'static str) + Send 
 
 fn run(inner: Arc<Inner>, rx: Receiver<Ev>, on_change: impl Fn(&'static str)) {
     let sees_git = inner.sees_git();
-    // The debounce deadline, and when the changes waiting on it started (to cap the wait at MAX_WAIT).
     let mut deadline: Option<Instant> = None;
     let mut first: Option<Instant> = None;
     let mut git_changed = false;
@@ -451,8 +430,8 @@ fn run(inner: Arc<Inner>, rx: Receiver<Ev>, on_change: impl Fn(&'static str)) {
 #[cfg(target_os = "linux")]
 fn backend_start(inner: &Arc<Inner>, tx: Sender<Ev>) -> Result<(), String> {
     inner.ino.init()?;
-    // The root folder itself, then the git dirs, then the rest: if the tree runs out of watches, the first two are
-    // what still catches top-level edits and every git change.
+    // The root, then the git dirs, then the rest: out of watches, the first two still catch top-level edits and git
+    // changes.
     let mut walk = match inner.ino.watch(&inner.root, "") {
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EMFILE)) => Err(e.to_string()),
         _ => Ok(()),
@@ -487,9 +466,8 @@ fn backend_start(inner: &Arc<Inner>, tx: Sender<Ev>) -> Result<(), String> {
     Ok(())
 }
 
-// Out of inotify watches (the user's limit is shared by every program): rather than turning live updates off, drop
-// the per-folder watches, so other programs get theirs back, and keep the root and the git dirs, which still catch
-// top-level edits, commits, branch changes and the index.
+// Out of inotify watches (a limit shared by every program the user runs): drop the per-folder watches so other
+// programs get theirs back, and keep the root and the git dirs.
 #[cfg(target_os = "linux")]
 fn degrade(inner: &Arc<Inner>, err: &str) {
     if inner.ino.ino_of("").is_none() {
@@ -538,8 +516,7 @@ fn backend_skip_changed(inner: &Arc<Inner>, rel: &str, skip: bool) {
     }
 }
 
-// The kernel dropped events, so directories may have come or gone unseen: drop the watches whose directory is gone or
-// was replaced, then walk the whole tree and watch what's missing.
+// The kernel dropped events: drop watches whose directory is gone or replaced, then watch what's missing.
 #[cfg(target_os = "linux")]
 fn backend_rescan(inner: &Arc<Inner>) {
     use std::os::unix::fs::MetadataExt;
@@ -623,10 +600,8 @@ mod linux {
     use std::sync::{Mutex, RwLock};
     use std::time::Duration;
 
-    // Changes to entries (create, delete, move, modify, attributes), but never opens or reads, so git reading files
-    // doesn't wake us. ATTRIB and MODIFY change a file in place; the rest add or remove a name. ONLYDIR and
-    // DONT_FOLLOW: if a directory is swapped for a symlink between listing it and watching it, the watch fails
-    // rather than following the link out of the repo.
+    // No opens or reads, so git reading files doesn't wake us. ONLYDIR and DONT_FOLLOW: a directory swapped for a
+    // symlink between listing and watching fails rather than following the link out of the repo.
     const MASK: u32 = libc::IN_ATTRIB
         | libc::IN_CREATE
         | libc::IN_MODIFY
@@ -638,7 +613,6 @@ mod linux {
         | libc::IN_ONLYDIR
         | libc::IN_DONT_FOLLOW;
 
-    // dir relative to the root -> (watch descriptor, inode), and back
     type Wds = HashMap<i32, String>;
     // Each watched directory's path to its watch descriptor and inode, and the reverse map.
     type Dirs = (HashMap<String, (i32, u64)>, Wds);
@@ -653,10 +627,9 @@ mod linux {
         // Set while the reader holds events it has read but not yet counted (see Watcher::changes_seen).
         busy: AtomicBool,
         dirs: Mutex<Dirs>,
-        // Debug builds with REVUE_TEST=1: watches past this many fail with ENOSPC, to test running out of them.
+        // Test hooks (debug builds with REVUE_TEST=1): a watch limit (ENOSPC past it), and pauses before each read
+        // and between changes_seen's two looks.
         limit: Option<usize>,
-        // Debug builds with REVUE_TEST=1: how long the reader waits before each read, and changes_seen between its two
-        // looks, to test the reader taking an event while a request asks for the version.
         reader_delay: Option<Duration>,
         version_gap: Option<Duration>,
     }
@@ -732,9 +705,8 @@ mod linux {
             }
         }
 
-        // Events the kernel has queued that nobody has counted yet: still unread, or read and not yet counted. busy is
-        // asked again after the queue: an event the reader takes between the first look and FIONREAD is then still
-        // being counted (busy) or counted already, which changes_seen reads after this.
+        // Events the kernel has queued that nobody has counted yet. busy is asked again after FIONREAD: an event the
+        // reader takes in between is then still busy or counted already, which changes_seen reads after this.
         pub fn pending(&self) -> bool {
             if self.busy.load(Ordering::SeqCst) {
                 return true;
@@ -745,7 +717,6 @@ mod linux {
             queued || self.busy.load(Ordering::SeqCst)
         }
 
-        // The pause between changes_seen's two looks, for tests (see version_gap).
         pub fn version_gap(&self) {
             if let Some(d) = self.version_gap {
                 std::thread::sleep(d);
@@ -762,7 +733,6 @@ mod linux {
             self.dirs.lock().unwrap().0.get(rel).map(|&(_, ino)| ino)
         }
 
-        // Watch the directory at `abs` under the name `rel`.
         pub fn watch(&self, abs: &Path, rel: &str) -> std::io::Result<()> {
             let st = std::fs::symlink_metadata(abs)?;
             if !st.is_dir() {
@@ -814,7 +784,7 @@ mod linux {
         }
     }
 
-    // The relative names of a batch of raw events, with their kind ("rename" or not); None for an overflow.
+    // The relative names of a batch of raw events, and whether each is a rename; None for an overflow.
     fn parse(ino: &Inotify, buf: &[u8], out: &mut Vec<Option<(String, bool)>>) {
         let head = std::mem::size_of::<libc::inotify_event>();
         let mut off = 0usize;
@@ -867,8 +837,7 @@ mod linux {
             if r == 0 {
                 continue;
             }
-            // Busy before the read, cleared after counting: in between, the events are neither queued (so the
-            // kernel no longer reports them) nor counted.
+            // Busy from before the read until counted: in between, the events are neither queued nor counted.
             if let Some(d) = ino.reader_delay {
                 std::thread::sleep(d);
             }
@@ -885,8 +854,8 @@ mod linux {
             }
             events.clear();
             parse(ino, &buf[..n as usize], &mut events);
-            // Count before handing on, so a request right after a write never gets an answer from before it. Lock
-            // files and editor temp files don't count: git takes index.lock even when it changes nothing.
+            // Count before handing on. Lock and temp files don't count: git takes index.lock even when it changes
+            // nothing.
             if events.iter().any(|e| e.as_ref().is_none_or(|(rel, _)| rel.is_empty() || !skip_file(rel))) {
                 inner.seen.fetch_add(1, Ordering::SeqCst);
             }
@@ -915,7 +884,6 @@ mod linux {
 #[cfg(not(target_os = "linux"))]
 fn backend_start(inner: &Arc<Inner>, tx: Sender<Ev>) -> Result<(), String> {
     use notify::{RecursiveMode, Watcher as _};
-    // Each watched folder and the name its paths get (see the top of the file).
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let mut bases: Vec<(PathBuf, String)> = Vec::new();
     if let Some(c) = &inner.common_dir {
@@ -927,7 +895,6 @@ fn backend_start(inner: &Arc<Inner>, tx: Sender<Ev>) -> Result<(), String> {
     bases.push((inner.root.clone(), String::new()));
     bases.push((real(&inner.root), String::new()));
     let map = bases.clone();
-    // Counted until run() has handled each one (see Watcher::unsent).
     let queued = inner.queued.clone();
     let send = move |ev| send_counted(&queued, &tx, ev);
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
@@ -939,10 +906,8 @@ fn backend_start(inner: &Arc<Inner>, tx: Sender<Ev>) -> Result<(), String> {
             if ev.paths.is_empty() {
                 send(Ev::Unknown { in_git: true });
             }
-            // Windows reports a folder as modified when a file in it is added, removed or renamed, and that file's
-            // own event comes too. For the .git folder that would make every index refresh (git takes index.lock and
-            // renames it over the index) look like a git change, so a change to the .git folder in place is dropped;
-            // its creation, removal or a rename of it still counts.
+            // Windows also reports a folder as modified when a file in it is added, removed or renamed, which would
+            // make every index refresh look like a git change, so an in-place change to .git itself is dropped.
             let in_place = matches!(ev.kind, notify::EventKind::Modify(k) if !matches!(k, notify::event::ModifyKind::Name(_)));
             for p in ev.paths {
                 let rel = map.iter().find_map(|(base, key)| {
@@ -981,10 +946,9 @@ fn backend_renamed(_inner: &Arc<Inner>, _rel: &str) {}
 #[cfg(not(target_os = "linux"))]
 fn backend_forget(_inner: &Arc<Inner>, _rel: &str) {}
 
-// One recursive watch covers everything; skipping only filters events, which the refreshed cache already does.
+// One recursive watch covers everything; skipping only filters events.
 #[cfg(not(target_os = "linux"))]
 fn backend_skip_changed(_inner: &Arc<Inner>, _rel: &str, _skip: bool) {}
 
-// One recursive watch covers everything; there is nothing to rescan.
 #[cfg(not(target_os = "linux"))]
 fn backend_rescan(_inner: &Arc<Inner>) {}
