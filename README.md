@@ -134,13 +134,15 @@ revue ~/notes         # a folder that isn't in a repo opens as a plain folder
 
 The page opens on your uncommitted changes: every changed file's diff, one after another, next to the file tree.
 
+<!-- shortcuts: readme -->
 | Press | To |
 |---|---|
 | `j` `k` | step to the next / previous changed file |
 | `Esc` | go back to all of them |
-| `1` `2` `3` | switch between Changes, History and Branch |
 | Ctrl+click (⌘+click) | go to a definition |
+| `1` `2` `3` | switch between Changes, History and Branch |
 | `?` | list every shortcut |
+<!-- /shortcuts -->
 
 revue prints the page's address and listens on port 4777, or on a free port if that one is taken; Ctrl+C stops it. See every [option](docs/options.md) and [shortcut](docs/keyboard-shortcuts.md), and [plain folders](docs/plain-folders.md) for folders outside a repo.
 

@@ -294,6 +294,44 @@ export class Repo extends Folder {
   }
 }
 
+// ---------------------------------------------------------------- repo contents shared by several specs
+// Commits `n` files, f01.txt … (lines(size) each), in "initial", then edits line `edit + 1` of each in the working tree.
+// Returns their names.
+export function editedFiles(repo: Repo, n: number, size = 10, edit = 4): string[] {
+  const files = Array.from({ length: n }, (_, i) => `f${String(i + 1).padStart(2, '0')}.txt`);
+  for (const f of files) repo.write(f, lines(size));
+  repo.commit('initial');
+  for (const f of files) repo.write(f, lines(size, edit));
+  return files;
+}
+
+// No default base branch (main, master, origin/main, origin/master or develop): "base" (a.txt) is on trunk, and topic,
+// checked out, adds t.txt in "topic work".
+export function noDefaultBase(repo: Repo) {
+  repo.write('a.txt', 'a\n');
+  repo.commit('base');
+  repo.git('branch', '-m', 'main', 'trunk');
+  repo.switch('topic', true);
+  repo.write('t.txt', 'topic\n');
+  repo.commit('topic work');
+}
+
+// `n` commits on main, "commit 1" … "commit n", the first adding a.txt, with the increasing fixed dates Repo.commit
+// gives. One git fast-import makes them all, rather than two git runs each (the log loads 200 at a time).
+export function manyCommits(repo: Repo, n: number) {
+  let stream = '';
+  for (let i = 1; i <= n; i++) {
+    const who = `Test <test@example.com> ${1_700_000_000 + i * 60} +0000`;
+    const msg = `commit ${i}\n`;
+    stream += `commit refs/heads/main\nauthor ${who}\ncommitter ${who}\ndata ${msg.length}\n${msg}`;
+    if (i === 1) stream += 'M 100644 inline a.txt\ndata 2\na\n';
+    stream += '\n';
+  }
+  // Repo.git's environment, run directly because Repo.git gives git no stdin.
+  execFileSync('git', ['fast-import', '--quiet'], { cwd: repo.dir, input: stream, env: cleanEnv(), stdio: 'pipe' });
+  repo.git('reset', '-q', '--hard'); // the index and work tree, which fast-import leaves alone
+}
+
 // ---------------------------------------------------------------- servers
 export type Json = any;
 export type Res = { status: number; body: Json };
@@ -499,6 +537,30 @@ export async function hold(page: Page, match: (u: URL) => boolean, { answer = fa
     await (response ? route.fulfill({ response }) : route.continue());
   });
   return { held: request.then(() => {}), release, answered: () => request.then(r => r.response()) };
+}
+
+// hold() for History's commit list: the pages of /api/log, not the lookup of a single commit (limit=1).
+export const holdCommitList = (page: Page, opts?: { answer?: boolean }) =>
+  hold(page, u => u.pathname === '/api/log' && u.searchParams.get('limit') !== '1', opts);
+
+// Holds the first request `match` picks, which `ask` makes, until `change` (a ref change: a `git` live update) has made
+// the page ask again and those newer requests are answered, and then lets it through: the live update's load is the one
+// that draws. (The watcher may report the change in more than one message, so there can be more than one.)
+export async function overtake(page: Page, match: (u: URL) => boolean, ask: () => Promise<unknown>, change: () => void) {
+  const seen: Request[] = [];
+  page.on('request', r => { if (match(new URL(r.url()))) seen.push(r); });
+  const held = await hold(page, match);
+  await ask();
+  await expect.poll(() => seen.length).toBe(1);
+  change();
+  await expect.poll(() => seen.length).toBeGreaterThanOrEqual(2);
+  await Promise.all(seen.slice(1).map(r => r.response()));
+  held.release();
+}
+
+// Context and Split/Unified, which the toolbar shows only where a text diff is drawn.
+export async function expectDiffControls(page: Page, visible: boolean) {
+  for (const control of [page.locator('#context-ctl'), page.locator('#layout-seg')]) await expect(control).toBeVisible({ visible });
 }
 
 // The view in the URL's hash (writeHash) as a plain object, e.g. { mode: 'branch', base: 'main', file: 'a.txt' }.

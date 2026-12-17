@@ -317,13 +317,15 @@ fn revue_show_previews_markdown_svg_and_mermaid_files_only() {
 }
 
 #[test]
-fn enum_arguments_outside_their_schema_are_refused() {
+fn arguments_outside_their_schema_are_refused() {
     // A value the schema doesn't list, or one of the wrong type, would otherwise mean the default (view "bogus" showed
-    // the diff) or reach the server. Each is refused before anything is shown, stored or started.
+    // the diff) or reach the server: booleans, numbers and strings of the wrong type quietly meant the default (git
+    // "false" opened the repo, show "false" moved the browser, limit "50" listed 30), and a misspelled name was
+    // ignored. Each is refused before anything is shown, stored or started.
     let dir = repo();
     let r = dir.path().to_str().unwrap();
     let mut m = Mcp::start();
-    m.ok("revue_changes", json!({ "repo": r })); // starts the server
+    m.ok("revue_changes", json!({ "repo": r })); // starts the repo's server
     let port = port_of(&m.ok("revue_status", json!({ "repo": r })));
     let tab = follower(port);
     let navigated = || tab.named("navigate", 0).iter().map(|d| serde_json::from_str::<Value>(d).unwrap()).collect::<Vec<_>>();
@@ -331,7 +333,10 @@ fn enum_arguments_outside_their_schema_are_refused() {
     const VIEW: &str = r#"view must be "file", "diff" or "preview""#;
     const SIDE: &str = r#"side must be "new" or "old""#;
     const MODE: &str = r#"mode must be "working", "commit" or "branch""#;
+    let long = "x".repeat(5000);
+    let show_takes = "path, line, endLine, view, side, repo, git, mode, ref, base, head, persist, newTab";
     for (tool, bad, want) in [
+        // A value an enum doesn't list.
         ("revue_show", json!({ "path": "lib.js", "view": "bogus" }), format!(r#"{VIEW}, not "bogus""#)),
         ("revue_show", json!({ "path": "lib.js", "side": "sideways" }), format!(r#"{SIDE}, not "sideways""#)),
         ("revue_show", json!({ "path": "lib.js", "mode": "bogus" }), format!(r#"{MODE}, not "bogus""#)),
@@ -343,43 +348,7 @@ fn enum_arguments_outside_their_schema_are_refused() {
         ("revue_annotate", json!({ "path": "lib.js", "line": 1, "text": "x", "side": "before" }), format!(r#"{SIDE}, not "before""#)),
         ("revue_annotations", json!({ "action": "delete" }), r#"action must be "list" or "clear", not "delete""#.to_string()),
         ("revue_definitions", json!({ "name": "helper", "side": 0 }), "side must be a string, not 0".to_string()),
-    ] {
-        let mut args = json!({ "repo": r });
-        args.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
-        let (text, err) = m.tool(tool, args);
-        assert!(err, "{tool} {bad}: {text}");
-        assert_eq!(text, want, "{tool} {bad}");
-    }
-    assert!(m.ok("revue_annotations", json!({ "repo": r })).starts_with("No notes"), "a refused note was stored");
-
-    // None of those moved the tab: the only navigation it gets is this one, with each enum given one of its values.
-    let shown = m.ok("revue_show", json!({ "repo": r, "path": "lib.js", "line": 1, "view": "file", "side": "old", "mode": "working" }));
-    assert!(shown.contains("Browser: moved the open revue tab"), "{shown}");
-    assert!(wait_until(5000, || navigated().iter().any(|v| v["view"] == "file" && v["side"] == "old")));
-    let views: Vec<Value> = navigated().iter().map(|v| json!([v["file"], v["view"], v["side"], v["mode"]])).collect();
-    assert_eq!(views, [json!(["lib.js", "file", "old", "working"])]);
-    // Null and "" still mean the default, as they did.
-    m.ok("revue_annotate", json!({ "repo": r, "path": "lib.js", "line": 1, "text": "kept", "side": "", "mode": null, "show": false }));
-    let listed = m.ok("revue_annotations", json!({ "repo": r, "action": "list" }));
-    assert!(listed.contains("1 note(s) in working tree vs HEAD") && listed.contains("    kept"), "{listed}");
-    assert!(m.ok("revue_definitions", json!({ "repo": r, "name": "helper", "side": "new" })).starts_with("* lib.js:1"));
-}
-
-#[test]
-fn arguments_of_the_wrong_type_or_name_are_refused() {
-    // Booleans, numbers and strings of the wrong type quietly meant the default (git "false" opened the repo, show
-    // "false" moved the browser, limit "50" listed 30), and a misspelled name was ignored. Each is refused before
-    // anything is shown, stored or started.
-    let dir = repo();
-    let r = dir.path().to_str().unwrap();
-    let mut m = Mcp::start();
-    m.ok("revue_changes", json!({ "repo": r })); // starts the repo's server
-    let port = port_of(&m.ok("revue_status", json!({ "repo": r })));
-    let tab = follower(port);
-
-    let long = "x".repeat(5000);
-    let show_takes = "path, line, endLine, view, side, repo, git, mode, ref, base, head, persist, newTab";
-    for (tool, bad, want) in [
+        // A boolean, a number or a string of the wrong type, or past its bounds.
         ("revue_show", json!({ "path": "lib.js", "git": "false" }), r#"git must be true or false, not "false""#.to_string()),
         ("revue_open", json!({ "newTab": "true" }), r#"newTab must be true or false, not "true""#.to_string()),
         ("revue_open", json!({ "persist": 1 }), "persist must be true or false, not 1".to_string()),
@@ -416,18 +385,30 @@ fn arguments_of_the_wrong_type_or_name_are_refused() {
     assert!(!status.contains("plain folder"), "{status}");
     assert!(m.ok("revue_annotations", json!({ "repo": r })).starts_with("No notes"), "a refused note was stored");
 
-    // Valid values of each type still work: a note kept from the tab, an integer written 2.0, the log's limit.
-    m.ok("revue_annotate", json!({ "repo": r, "path": "lib.js", "line": 1.0, "text": "kept", "show": false, "side": "", "mode": "" }));
-    assert!(m.ok("revue_annotations", json!({ "repo": r, "all": true })).contains("    kept"));
+    // None of those moved the tab: the first navigation it gets is this one, with each enum given one of its values.
+    let shown = m.ok("revue_show", json!({ "repo": r, "path": "lib.js", "line": 1, "view": "file", "side": "old", "mode": "working" }));
+    assert!(shown.contains("Browser: moved the open revue tab"), "{shown}");
+    assert!(wait_until(5000, || navigated().iter().any(|v| v["view"] == "file" && v["side"] == "old")));
+    let views: Vec<Value> = navigated().iter().map(|v| json!([v["file"], v["view"], v["side"], v["mode"]])).collect();
+    assert_eq!(views, [json!(["lib.js", "file", "old", "working"])]);
+    // Null and "" still mean the default, as they did.
+    m.ok("revue_annotate", json!({ "repo": r, "path": "lib.js", "line": 1, "text": "kept", "side": "", "mode": null, "show": false }));
+    let listed = m.ok("revue_annotations", json!({ "repo": r, "action": "list" }));
+    assert!(listed.contains("1 note(s) in working tree vs HEAD") && listed.contains("    kept"), "{listed}");
+    assert!(m.ok("revue_definitions", json!({ "repo": r, "name": "helper", "side": "new" })).starts_with("* lib.js:1"));
+
+    // Valid values of each type still work: a note kept from the tab, an integer written 1.0, the log's limit.
+    m.ok("revue_annotate", json!({ "repo": r, "path": "lib.js", "line": 1.0, "text": "also kept", "show": false, "side": "", "mode": "" }));
+    assert!(m.ok("revue_annotations", json!({ "repo": r, "all": true })).contains("    also kept"));
     assert_eq!(m.ok("revue_log", json!({ "repo": r, "limit": 1, "skip": 0, "all": false })).lines().count(), 1);
     // "" means the default, and isn't sent on: the tab is moved to the working view's new side.
     let shown = m.ok("revue_show", json!({ "repo": r, "path": "lib.js", "line": 1, "side": "", "mode": "", "ref": "", "view": "" }));
     assert!(shown.contains(&format!("URL: http://127.0.0.1:{port}/#mode=working&file=lib.js&view=file&line=1\n")), "{shown}");
     // Wait for this call's own navigation, so one a refused call made first would be counted too.
-    let navigated = || tab.named("navigate", 0).iter().map(|d| serde_json::from_str::<Value>(d).unwrap()).collect::<Vec<_>>();
-    assert!(wait_until(5000, || navigated().iter().any(|v| v["view"] == "file" && v["line"] == 1)));
+    assert!(wait_until(5000, || navigated().iter().any(|v| v["view"] == "file" && v["side"] == "new")));
     let views: Vec<Value> = navigated().iter().map(|v| json!([v["file"], v["view"], v["line"], v["side"], v["mode"]])).collect();
-    assert_eq!(views, [json!(["lib.js", "file", 1, "new", "working"])], "only the valid revue_show moved the tab");
+    let want = [json!(["lib.js", "file", 1, "old", "working"]), json!(["lib.js", "file", 1, "new", "working"])];
+    assert_eq!(views, want, "only the valid revue_shows moved the tab");
 
     // A number of lines of context, as clients send it, and a limit of 0, which means the default.
     let diff = m.ok("revue_diff", json!({ "repo": r, "path": "lib.js", "context": 0 }));

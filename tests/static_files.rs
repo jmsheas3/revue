@@ -10,57 +10,45 @@ fn repo() -> (TempDir, Server) {
     (dir, s)
 }
 
+// The page is served; a directory under public/ or a missing file is a 404, not a crash, and the server still
+// answers after them.
 #[test]
-fn directories_under_public_are_404_not_a_crash() {
+fn index_is_served_and_anything_else_is_404_not_a_crash() {
     let (_dir, s) = repo();
-    assert_eq!(s.get("/vendor", &[]).status, 404);
-    assert_eq!(s.get("/vendor/", &[]).status, 404);
-}
-
-#[test]
-fn missing_files_are_404() {
-    let (_dir, s) = repo();
-    assert_eq!(s.get("/no-such-file.js", &[]).status, 404);
-}
-
-#[test]
-fn index_is_served_and_the_server_still_answers() {
-    let (_dir, s) = repo();
-    let res = s.get("/", &[]);
-    assert_eq!(res.status, 200);
-    assert!(res.header("content-type").unwrap().contains("text/html"));
-    assert_eq!(s.get("/vendor", &[]).status, 404);
-    assert_eq!(s.get("/api/info", &[]).status, 200);
-}
-
-#[test]
-fn static_files_carry_a_csp_that_allows_no_inline_or_outside_scripts() {
-    let (_dir, s) = repo();
-    let res = s.get("/", &[]);
-    let csp = res.header("content-security-policy").unwrap();
-    let script = csp.split(';').map(str::trim).find(|d| d.starts_with("script-src")).unwrap();
-    assert_eq!(script, "script-src 'self'");
-    assert!(csp.contains("default-src 'none'"));
-    assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+    for (path, want) in [("/vendor", 404), ("/vendor/", 404), ("/no-such-file.js", 404), ("/", 200), ("/vendor", 404), ("/api/info", 200)] {
+        assert_eq!(s.get(path, &[]).status, want, "{path}");
+    }
+    assert!(s.get("/", &[]).header("content-type").unwrap().contains("text/html"));
 }
 
 fn directive(csp: &str, name: &str) -> String {
     csp.split(';').map(str::trim).find(|d| d.split(' ').next() == Some(name)).unwrap_or_default().to_string()
 }
 
-// The UI sets styles through the CSSOM only, so a style attribute or <style> that got into the page (from a markdown
-// preview) is blocked, images load only from this server or the data: URLs of the diagrams the page draws, frames
-// only from this server (the diagram renderer), and a <base> can't move where relative URLs go.
+// Scripts load only from this server, none inline. The UI sets styles through the CSSOM only, so a style attribute or
+// <style> that got into the page (from a markdown preview) is blocked, images load only from this server or the data:
+// URLs of the diagrams the page draws, frames only from this server (the diagram renderer), and a <base> can't move
+// where relative URLs go.
 #[test]
-fn static_files_carry_a_csp_that_allows_no_inline_styles_or_outside_images() {
+fn static_files_carry_a_csp_that_allows_nothing_inline_or_from_outside() {
     let (_dir, s) = repo();
-    let res = s.get("/app.js", &[]);
-    let csp = res.header("content-security-policy").unwrap();
-    assert_eq!(directive(csp, "style-src"), "style-src 'self'");
-    assert_eq!(directive(csp, "img-src"), "img-src 'self' data:");
-    assert_eq!(directive(csp, "frame-src"), "frame-src 'self'");
-    assert_eq!(directive(csp, "frame-ancestors"), "frame-ancestors 'none'");
-    assert_eq!(directive(csp, "base-uri"), "base-uri 'none'");
+    let directives = [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self' data:",
+        "frame-src 'self'",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+    ];
+    for path in ["/", "/app.js"] {
+        let res = s.get(path, &[]);
+        let csp = res.header("content-security-policy").unwrap();
+        for want in directives {
+            assert_eq!(directive(csp, want.split(' ').next().unwrap()), want, "{path}");
+        }
+        assert_eq!(res.header("x-content-type-options"), Some("nosniff"), "{path}");
+    }
 }
 
 // The diagram renderer is a sandbox of its own (an opaque origin), which can load none of this server's files

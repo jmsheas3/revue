@@ -1,6 +1,5 @@
-// In-process reads of the repository through gitoxide: refs, revisions, trees, the index, blobs and the log.
-// Each call takes a thread-local handle from one shared repository per root, so object and ref lookups are fresh
-// (gix rereads loose refs, packed-refs and new packs as they change) without spawning git.
+// In-process reads of the repository through gitoxide. Each call takes a fresh thread-local handle from one shared
+// repository per root, so ref and object lookups see changes without spawning git.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -20,8 +19,8 @@ pub fn open(root: &Path) -> Result<gix::Repository> {
     if let Some(r) = map.get(root) {
         return Ok(r.to_thread_local());
     }
-    // index.threads=1: gix would otherwise decode an index with extensions on threads it can't start without panicking
-    // (`.expect`, see git::spawn), and an index is small enough that one thread costs nothing.
+    // index.threads=1: gix would otherwise decode an index with extensions on threads whose spawn panics on failure
+    // (see git::spawn).
     let opts = gix::open::Options::default().config_overrides(["index.threads=1"]);
     let mut repo = gix::open_opts(root, opts).map_err(|e| internal(format!("cannot open repository {}: {e}", root.display())))?;
     repo.object_cache_size_if_unset(8 * 1024 * 1024);
@@ -119,14 +118,12 @@ pub fn index_files(root: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-// The blob for `path` in the tree at `spec`. git's own messages for a bad revision or a missing path, so they
-// map to 400 and 404 the same way.
+// The blob for `path` in the tree at `spec`, failing with git's own messages so they map to 400 and 404.
 pub fn blob_at(root: &Path, spec: &str, path: &str) -> Result<ObjectId> {
     let repo = open(root)?;
     let tree = tree_of(&repo, spec).ok_or_else(|| http_error(400, format!("fatal: Not a valid object name {spec}:{path}")))?;
     let entry = tree.lookup_entry_by_path(path).ok().flatten();
     match entry {
-        // A submodule is a commit of another repo, so there is no blob here to show.
         Some(e) if e.mode().is_commit() => Err(http_error(400, format!("{path} is a submodule"))),
         Some(e) if !e.mode().is_tree() => Ok(e.object_id()),
         _ => {
@@ -148,8 +145,8 @@ pub fn blob_size(root: &Path, id: ObjectId) -> Result<u64> {
     repo.find_header(id).map(|h| h.size()).map_err(|_| internal(format!("fatal: unable to read {id}")))
 }
 
-// The commit checked out in the repo at `dir` (a repo nested in the work tree, which git lists untracked as `dir/`):
-// what `git add` records for it, as a gitlink. None when it has none yet, or `dir` holds no repo of its own.
+// The commit checked out in a repo nested at `dir`, which `git add` would record as a gitlink. None when it has none
+// yet, or `dir` holds no repo of its own.
 pub fn nested_head(dir: &Path) -> Option<ObjectId> {
     if std::fs::symlink_metadata(dir.join(".git")).is_err() {
         return None;
@@ -222,8 +219,8 @@ pub struct LogEntry {
     pub parents: Vec<String>,
 }
 
-// Every ref with the object it points to after peeling tags. Packed refs carry that id (git writes packed-refs fully
-// peeled), so only loose refs, usually a handful of branches, need objects read; repos with thousands of tags stay fast.
+// Every ref with the object it points to after peeling tags. Packed refs carry their peeled id, so only loose refs
+// need objects read, which keeps repos with thousands of tags fast.
 fn ref_targets(repo: &gix::Repository) -> Vec<(String, ObjectId)> {
     let loose: std::collections::HashSet<String> = repo
         .refs
@@ -283,8 +280,8 @@ fn decorations(repo: &gix::Repository, refs: &[(String, ObjectId)]) -> HashMap<O
     map
 }
 
-// The subject as `git log --format=%s` shows it: the first paragraph after any blank lines, its lines joined by
-// spaces with trailing whitespace dropped (leading whitespace stays), which drops the CR of a CRLF line as git does.
+// The subject as `git log --format=%s` shows it: the first paragraph, its lines joined by spaces with trailing
+// whitespace (and so a CRLF's CR) dropped.
 fn subject_of(msg: &str) -> String {
     msg.lines()
         .skip_while(|l| l.trim().is_empty())
@@ -294,8 +291,7 @@ fn subject_of(msg: &str) -> String {
         .join(" ")
 }
 
-// The body as `git log --format=%b` shows it, without the trailing whitespace: what follows the subject paragraph
-// and the blank (whitespace-only) lines after it, exactly as the message has it, so CRLF lines keep their CRs.
+// The body as `git log --format=%b` shows it, without the trailing whitespace; CRLF lines keep their CRs.
 fn body_of(msg: &str) -> String {
     let blank = |l: &&str| l.trim().is_empty();
     let mut lines = msg.split_inclusive('\n').peekable();
@@ -309,11 +305,9 @@ fn commit_time(c: &gix::Commit<'_>) -> i64 {
     c.committer().ok().and_then(|s| s.time.split_whitespace().next().and_then(|t| t.parse().ok())).unwrap_or(0)
 }
 
-// Commits newest first by committer time, like `git log --skip --max-count`, from `tip` (a ref) or from every ref
-// (`all`: the refs in name order, then HEAD, as git adds them). Commits with the same time come out in the order they
-// were queued, as git's do, so a listing matches git's line for line. When the checked-out branch has no commits yet
-// (a new repo, or `git switch --orphan`), its history is empty rather than an error (git log fails there), while
-// `all` and other branches list as usual.
+// Commits newest first by committer time, like `git log --skip --max-count`, from `tip` or from every ref (`all`: the
+// refs in name order, then HEAD, as git adds them). Ties come out in the order they were queued, as git's do, so a
+// listing matches git's line for line. An unborn checked-out branch's history is empty rather than an error.
 pub fn log(root: &Path, tip: Option<&str>, all: bool, skip: usize, limit: usize) -> Result<Vec<LogEntry>> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashSet};
@@ -362,8 +356,6 @@ pub fn log(root: &Path, tip: Option<&str>, all: bool, skip: usize, limit: usize)
         let Some((_, _, id)) = queue.pop() else { break };
         let commit = repo.find_commit(id).map_err(|_| internal(format!("fatal: unable to read {id}")))?;
         // A shallow clone's boundary commits name parents it never fetched: the history ends there, as git's does.
-        // Only parents that exist go into `seen`, so a seen one needs no lookup and a missing one is looked up (and
-        // dropped) each time a commit names it.
         let mut parents: Vec<ObjectId> = Vec::new();
         for p in commit.parent_ids().map(|p| p.detach()) {
             if !seen.contains(&p) {

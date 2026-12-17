@@ -4,11 +4,9 @@
 // focus kept on the same row when a live update rebuilds them, "Load more" and the divider between the two).
 import {
   test, expect, lines, fileTree, commitList, focusMain, section, treeRow, folderRow, viewLabel, overviewTitle,
-  tabIntoTree, tabIntoCommits, recordRequests, reload, cleanEnv, type Repo, type Server,
-  reEsc,
+  tabIntoTree, tabIntoCommits, recordRequests, reload, reEsc, editedFiles, manyCommits, type Repo, type Server,
 } from '../fixtures';
 import type { Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 
 
 // Opens the page with no tree load still to come once it returns. When the page's event stream opens after the first
@@ -122,13 +120,17 @@ test.describe('shortcuts', () => {
   // whose diffs didn't change.
   const markSection = (page: Page, path: string) => section(page, path).evaluate(el => el.setAttribute('data-drawn', 'before'));
   const marked = (page: Page) => page.locator('#main [data-drawn]');
-
-  test('r draws every section of the overview again', async ({ page, repo, revue }) => {
+  // threeChanges, opened with no tree load still to come and every section's diff drawn, and a.txt's section marked.
+  async function openMarked(page: Page, repo: Repo, revue: { start(): Promise<Server> }) {
     threeChanges(repo);
     const s = await revue.start();
     await openQuiet(page, s, 4);
     await expect(page.locator('#main table.code')).toHaveCount(3);
     await markSection(page, 'a.txt');
+  }
+
+  test('r draws every section of the overview again', async ({ page, repo, revue }) => {
+    await openMarked(page, repo, revue);
     await focusMain(page);
     const tree = page.waitForRequest(r => new URL(r.url()).pathname === '/api/tree');
     await page.keyboard.press('r');
@@ -141,10 +143,7 @@ test.describe('shortcuts', () => {
   // r draws new sections, which the browser lays out at an estimated height until they are drawn: the page must stay
   // where it was anyway, to the pixel (the scroll position and what is on screen).
   test('r keeps the overview where it was scrolled to', async ({ page, repo, revue }) => {
-    const files = Array.from({ length: 12 }, (_, i) => `f${String(i + 1).padStart(2, '0')}.txt`);
-    for (const f of files) repo.write(f, lines(20));
-    repo.commit('init');
-    for (const f of files) repo.write(f, lines(20, 9));
+    editedFiles(repo, 12, 20, 9);
     const s = await revue.start();
     await openQuiet(page, s, 12);
     const main = page.locator('#main');
@@ -200,11 +199,7 @@ test.describe('shortcuts', () => {
 
   // A refresh whose tree load a newer one superseded returns before drawing; r's force must survive it.
   test('r still redraws everything when a live update lands during it', async ({ page, repo, revue }) => {
-    threeChanges(repo);
-    const s = await revue.start();
-    await openQuiet(page, s, 4);
-    await expect(page.locator('#main table.code')).toHaveCount(3);
-    await markSection(page, 'a.txt');
+    await openMarked(page, repo, revue);
 
     // Hold the tree request r makes until a live update's tree has come back.
     let release!: () => void;
@@ -224,12 +219,24 @@ test.describe('shortcuts', () => {
     await expect(marked(page)).toHaveCount(0);
   });
 
+  const keysPanel = (page: Page) => page.getByRole('dialog', { name: 'Keyboard shortcuts' });
+  const keysButton = (page: Page) => page.getByRole('button', { name: 'Keyboard shortcuts' });
+  // threeChanges, with the shortcut list opened by ? from the main pane.
+  async function openKeys(page: Page, repo: Repo, revue: { start(): Promise<Server> }) {
+    threeChanges(repo);
+    const s = await revue.start();
+    await s.open(page);
+    await focusMain(page);
+    await page.keyboard.press('?');
+    await expect(keysPanel(page)).toBeFocused();
+    return { panel: keysPanel(page), button: keysButton(page) };
+  }
+
   test('? opens and closes the shortcut list', async ({ page, repo, revue }) => {
     threeChanges(repo);
     const s = await revue.start();
     await s.open(page);
-    const panel = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
-    const button = page.getByRole('button', { name: 'Keyboard shortcuts' });
+    const panel = keysPanel(page), button = keysButton(page);
     await expect(panel).toBeHidden();
     await focusMain(page);
 
@@ -259,10 +266,10 @@ test.describe('shortcuts', () => {
     threeChanges(repo);
     const s = await revue.start();
     await s.open(page);
-    await page.getByRole('button', { name: 'Keyboard shortcuts' }).click();
-    const panel = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
+    await keysButton(page).click();
+    const panel = keysPanel(page);
     await expect(panel).toBeVisible();
-    for (const text of ['parent folder', 'open / close a folder', 'move into the list', 'Home', 'End', 'Space']) {
+    for (const text of ['parent folder', 'open a folder', 'close a folder', 'move into the list', 'Home', 'End', 'Space']) {
       await expect(panel).toContainText(text);
     }
     await expect(panel.getByRole('heading', { name: 'File tree and commit list' })).toBeVisible();
@@ -271,14 +278,7 @@ test.describe('shortcuts', () => {
   // The keys panel is a popover: a press anywhere else closes it, and so does focus moving away from it. Focus going to
   // its own button keeps it open.
   test('the shortcut list closes on a press outside it', async ({ page, repo, revue }) => {
-    threeChanges(repo);
-    const s = await revue.start();
-    await s.open(page);
-    const panel = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
-    const button = page.getByRole('button', { name: 'Keyboard shortcuts' });
-    await focusMain(page);
-    await page.keyboard.press('?');
-    await expect(panel).toBeFocused();
+    const { panel, button } = await openKeys(page, repo, revue);
     // Back to the ? button, so the press below takes focus from the button and not from the list.
     await page.keyboard.press('Shift+Tab');
     await expect(button).toBeFocused();
@@ -292,15 +292,7 @@ test.describe('shortcuts', () => {
   });
 
   test('the shortcut list closes when focus leaves it', async ({ page, repo, revue }) => {
-    threeChanges(repo);
-    const s = await revue.start();
-    await s.open(page);
-    const panel = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
-    const button = page.getByRole('button', { name: 'Keyboard shortcuts' });
-    await focusMain(page);
-    await page.keyboard.press('?');
-    await expect(panel).toBeFocused();
-
+    const { panel, button } = await openKeys(page, repo, revue);
     // Tab moves on to the theme button, after the list.
     await page.keyboard.press('Tab');
     await expect(page.locator('#theme-btn')).toBeFocused();
@@ -324,11 +316,7 @@ test.describe('shortcuts', () => {
   });
 
   test('Ctrl+R is left to the browser rather than taken for r', async ({ page, repo, revue }) => {
-    threeChanges(repo);
-    const s = await revue.start();
-    await openQuiet(page, s, 4);
-    await expect(page.locator('#main table.code')).toHaveCount(3);
-    await markSection(page, 'a.txt');
+    await openMarked(page, repo, revue);
     await focusMain(page);
     // Every r keydown's Ctrl state and whether it was cancelled, read by a listener on window, which the event reaches
     // after the page's own (on document). It cancels the event itself, so the browser never reloads the page under the
@@ -597,9 +585,7 @@ test.describe('file tree', () => {
 
   // Tab into the tree lands on the selected file, however it was selected, unless a row was focused since.
   test('a file opened with j and k holds the tree\'s tab stop', async ({ page, repo, revue }) => {
-    for (const f of ['a.txt', 'b.txt', 'c.txt', 'd.txt']) repo.write(f, lines(5));
-    repo.commit('init');
-    for (const f of ['a.txt', 'b.txt', 'c.txt']) repo.write(f, lines(5, 2));
+    threeChanges(repo);
     const s = await revue.start();
     await openQuiet(page, s, 4);
     await expect(fileTree(page).locator('[role=treeitem][tabindex="0"]')).toHaveAttribute('data-path', 'a.txt');
@@ -624,9 +610,7 @@ test.describe('file tree', () => {
   });
 
   test('a file selected by the URL holds the tree\'s tab stop', async ({ page, repo, revue }) => {
-    for (const f of ['a.txt', 'b.txt', 'c.txt', 'd.txt']) repo.write(f, lines(5));
-    repo.commit('init');
-    for (const f of ['a.txt', 'b.txt', 'c.txt']) repo.write(f, lines(5, 2));
+    threeChanges(repo);
     const s = await revue.start();
     // Checked as the first render drew the tree: the load that follows the event stream's opening would move the tab
     // stop to the selected file in its own way (markSelected).
@@ -722,21 +706,7 @@ test.describe('commit list', () => {
     await expect(commitRow(page, 'third commit')).toBeFocused();
   });
 
-  // The log loads 200 commits at a time; "Load more…" is the list's last row. One git fast-import makes the commits
-  // (as in modes.spec.ts), with the same increasing fixed dates Repo.commit gives.
-  function manyCommits(repo: Repo, n: number) {
-    let stream = '';
-    for (let i = 1; i <= n; i++) {
-      const who = `Test <test@example.com> ${1_700_000_000 + i * 60} +0000`;
-      const msg = `commit ${i}\n`;
-      stream += `commit refs/heads/main\nauthor ${who}\ncommitter ${who}\ndata ${msg.length}\n${msg}`;
-      if (i === 1) stream += 'M 100644 inline a.txt\ndata 2\na\n';
-      stream += '\n';
-    }
-    execFileSync('git', ['fast-import', '--quiet'], { cwd: repo.dir, input: stream, env: cleanEnv(), stdio: 'pipe' });
-    repo.git('reset', '-q', '--hard');
-  }
-
+  // The log loads 200 commits at a time; "Load more…" is the list's last row.
   test('"Load more" from the keyboard moves focus on to the rows it adds', async ({ page, repo, revue }) => {
     manyCommits(repo, 405);
     const s = await revue.start();

@@ -7,17 +7,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   test, expect, lines, treeRow, folderRow, section, viewLabel, modeTab, commitList, recordRequests, removedLines, sectionPaths,
-  recordEvents, addedLines, hashParams,
+  recordEvents, addedLines, hashParams, editedFiles, expectDiffControls,
 } from '../fixtures';
 import type { Page } from '@playwright/test';
 
-
-const files = Array.from({ length: 12 }, (_, i) => `f${String(i + 1).padStart(2, '0')}.txt`);
-
 test('editing a file reloads only its overview section', async ({ page, repo, revue }) => {
-  for (const f of files) repo.write(f, lines(10));
-  repo.commit('initial');
-  for (const f of files) repo.write(f, lines(10, 4));
+  const files = editedFiles(repo, 12);
   const s = await revue.start();
   await s.open(page);
 
@@ -86,9 +81,6 @@ test('a new file appears in its place and a removed file disappears', async ({ p
 // in the view it is in.
 const fileTab = (page: Page, name: 'Diff' | 'File' | 'Preview') =>
   page.locator('#main .file-head').getByRole('button', { name, exact: true });
-async function expectDiffControls(page: Page, visible: boolean) {
-  for (const control of [page.locator('#context-ctl'), page.locator('#layout-seg')]) await expect(control).toBeVisible({ visible });
-}
 
 test('an open diff whose change is reverted turns into the file view, and stays there when it comes back', async ({ page, repo, revue }) => {
   repo.write('a.txt', lines(20)).commit('initial');

@@ -23,11 +23,18 @@ function setup(repo: Repo) {
 
 // The code cell of the new side of line `n` (the last code cell of the row, in either diff layout or the file view).
 const newCell = (page: Page, n: number) => page.locator(`#main tr[data-n="${n}"] td.src`).last();
+// The picker for helper's definitions.
+const helperPicker = (page: Page) => page.getByRole('menu', { name: 'Definitions of helper' });
+
+// Fills the repo with `make` and opens src/use.js, in its diff unless `view` (a part of the hash) says otherwise.
+async function openUse(page: Page, repo: Repo, revue: { start(): Promise<Server> }, make = setup, view = '') {
+  make(repo);
+  const s = await revue.start();
+  await s.open(page, `mode=working&file=src/use.js${view}`);
+}
 
 test('Ctrl+click in a diff jumps to the one clear definition, and Back returns to the click', async ({ page, repo, revue }) => {
-  setup(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js');
+  await openUse(page, repo, revue);
   await expect(newCell(page, 4)).toHaveText('  render();');
 
   await modClickWord(page, newCell(page, 4), 'render');
@@ -45,12 +52,10 @@ test('Ctrl+click in a diff jumps to the one clear definition, and Back returns t
 });
 
 test('Ctrl+click on a name with tied definitions opens a picker', async ({ page, repo, revue }) => {
-  setup(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js');
+  await openUse(page, repo, revue);
 
   await modClickWord(page, newCell(page, 5), 'helper');
-  const picker = page.getByRole('menu', { name: 'Definitions of helper' });
+  const picker = helperPicker(page);
   await expect(picker).toContainText('2 definitions of helper');
   const items = picker.getByRole('menuitem');
   await expect(items).toHaveText([/src\/x\.js:1.*function helper\(\)/, /src\/y\.js:1.*function helper\(\)/]);
@@ -70,12 +75,10 @@ test('Ctrl+click on a name with tied definitions opens a picker', async ({ page,
 });
 
 test('Esc closes the picker and puts focus back on the main pane', async ({ page, repo, revue }) => {
-  setup(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js');
+  await openUse(page, repo, revue);
 
   await modClickWord(page, newCell(page, 5), 'helper');
-  const picker = page.getByRole('menu', { name: 'Definitions of helper' });
+  const picker = helperPicker(page);
   const items = picker.getByRole('menuitem');
   await expect(items.first()).toBeFocused();
   await page.keyboard.press('ArrowDown');
@@ -94,10 +97,8 @@ test('Esc closes the picker and puts focus back on the main pane', async ({ page
 // As the header's menus do: Tab closes the picker and focus moves on from where the picker is, the end of the page,
 // rather than to the main pane, where Esc and a pick send it.
 test('Tab past the last item or Shift+Tab past the first closes the picker', async ({ page, repo, revue }) => {
-  setup(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js');
-  const picker = page.getByRole('menu', { name: 'Definitions of helper' });
+  await openUse(page, repo, revue);
+  const picker = helperPicker(page);
   const items = picker.getByRole('menuitem');
 
   await modClickWord(page, newCell(page, 5), 'helper');
@@ -120,9 +121,7 @@ test('Tab past the last item or Shift+Tab past the first closes the picker', asy
 });
 
 test('Ctrl+click works in the file view too', async ({ page, repo, revue }) => {
-  setup(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js&view=file');
+  await openUse(page, repo, revue, setup, '&view=file');
   await expect(page.locator('#main table.fileview')).toBeVisible();
 
   // The import on line 1, an unchanged line (the diff shows it too, as context).
@@ -136,9 +135,7 @@ test('Ctrl+click works in the file view too', async ({ page, repo, revue }) => {
 });
 
 test('a plain click on an identifier does not jump', async ({ page, repo, revue }) => {
-  setup(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js');
+  await openUse(page, repo, revue);
   const lookups = recordRequests(page, /^\/api\/def$/);
 
   await modClickWord(page, newCell(page, 4), 'render', false);
@@ -149,26 +146,31 @@ test('a plain click on an identifier does not jump', async ({ page, repo, revue 
   expect(lookups, 'only the Ctrl+click looked the word up').toHaveLength(1);
 });
 
-test('Ctrl+click in the old half of a split diff finds a definition the change adds', async ({ page, repo, revue }) => {
-  // helper() is called on an unchanged line but only defined in the working tree, so the old side has no definition.
-  repo.write('src/run.js', 'export function run() {\n  return helper();\n}\n');
-  repo.commit('init');
-  repo.write('src/run.js', 'export function run() {\n  return helper();\n}\n\nfunction helper() {\n  return 1;\n}\n');
-  const s = await revue.start();
-  // Wide enough for split, which is the default layout.
-  await page.setViewportSize({ width: 1600, height: 900 });
-  await s.open(page, 'mode=working&file=src/run.js');
-  const oldCell = page.locator('#main table.split tr[data-o="2"] td.src').first();
-  await expect(oldCell).toHaveText('  return helper();');
+// helper() is called on an unchanged line of src/run.js, but defined on one side of the change only: after it (the old
+// side has no definition) or before it (the working tree has none). A click on the other side finds it there.
+const RUN = 'export function run() {\n  return helper();\n}\n';
+const HELPER = '\nfunction helper() {\n  return 1;\n}\n';
+for (const [where, defined] of [['in the old half of a split diff', 'after'], ['on the new side', 'before']] as const) {
+  test(`Ctrl+click ${where} finds a definition the change ${defined === 'after' ? 'adds' : 'removes'}`, async ({ page, repo, revue }) => {
+    repo.write('src/run.js', defined === 'after' ? RUN : RUN + HELPER);
+    repo.commit('init');
+    repo.write('src/run.js', defined === 'after' ? RUN + HELPER : RUN);
+    const s = await revue.start();
+    // Wide enough for split, which is the default layout.
+    if (defined === 'after') await page.setViewportSize({ width: 1600, height: 900 });
+    await s.open(page, 'mode=working&file=src/run.js');
+    const cell = defined === 'after' ? page.locator('#main table.split tr[data-o="2"] td.src').first() : newCell(page, 2);
+    await expect(cell).toHaveText('  return helper();');
 
-  await modClickWord(page, oldCell, 'helper');
-  await expect(page.getByRole('status')).toHaveText('helper is only defined after this change');
-  const target = targetRows(page);
-  await expect(target).toHaveAttribute('data-n', '5');
-  await expect(target).toContainText('function helper()');
-  // In the file view of the new side, where the definition is (no side=old).
-  await expect(page).toHaveURL(/#mode=working&file=src%2Frun\.js&view=file&line=5$/);
-});
+    await modClickWord(page, cell, 'helper');
+    await expect(page.getByRole('status')).toHaveText(`helper is only defined ${defined} this change`);
+    const target = targetRows(page);
+    await expect(target).toHaveAttribute(defined === 'after' ? 'data-n' : 'data-o', '5');
+    await expect(target).toContainText('function helper()');
+    // In the file view of the side the definition is on (side=old for the old side only).
+    await expect(page).toHaveURL(new RegExp(`#mode=working&file=src%2Frun\\.js&view=file${defined === 'after' ? '' : '&side=old'}&line=5$`));
+  });
+}
 
 // Three `helper`s that nothing tells apart, called from src/use.js, which has a changed file before it (docs/a.txt) and
 // one after it (top.txt) in the tree: j and k from it would open one of those.
@@ -183,12 +185,10 @@ function threeHelpers(repo: Repo) {
 
 test.describe('the picker from the keyboard', () => {
   test('the arrows move through the definitions and wrap around, and Enter opens the focused one', async ({ page, repo, revue }) => {
-    threeHelpers(repo);
-    const s = await revue.start();
-    await s.open(page, 'mode=working&file=src/use.js');
+    await openUse(page, repo, revue, threeHelpers);
 
     await modClickWord(page, newCell(page, 2), 'helper');
-    const picker = page.getByRole('menu', { name: 'Definitions of helper' });
+    const picker = helperPicker(page);
     const items = picker.getByRole('menuitem');
     await expect(items).toHaveText([/^src\/x\.js:1/, /^src\/y\.js:1/, /^src\/z\.js:1/]);
     await expect(items.first()).toBeFocused();
@@ -217,11 +217,9 @@ test.describe('the picker from the keyboard', () => {
   });
 
   test('j, k and Esc in the picker stay there instead of reaching the page shortcuts', async ({ page, repo, revue }) => {
-    threeHelpers(repo);
-    const s = await revue.start();
-    await s.open(page, 'mode=working&file=src/use.js');
+    await openUse(page, repo, revue, threeHelpers);
     await modClickWord(page, newCell(page, 2), 'helper');
-    const picker = page.getByRole('menu', { name: 'Definitions of helper' });
+    const picker = helperPicker(page);
     const items = picker.getByRole('menuitem');
     await expect(items.first()).toBeFocused();
 
@@ -254,11 +252,9 @@ test.describe('the picker from the keyboard', () => {
 });
 
 test('a mouse press outside the picker closes it', async ({ page, repo, revue }) => {
-  threeHelpers(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js');
+  await openUse(page, repo, revue, threeHelpers);
   await modClickWord(page, newCell(page, 2), 'helper');
-  const picker = page.getByRole('menu', { name: 'Definitions of helper' });
+  const picker = helperPicker(page);
   await expect(picker.getByRole('menuitem').first()).toBeFocused();
 
   // The label above the main pane: plain text, so the press neither moves focus nor does anything else.
@@ -308,29 +304,9 @@ test('Ctrl+click on a name with no definition says so and stays put', async ({ p
   await expect(viewLabel(page)).toHaveText('src/use.js');
 });
 
-test('Ctrl+click on the new side finds a definition the change removes', async ({ page, repo, revue }) => {
-  // helper() is still called on an unchanged line, but its definition is gone from the working tree.
-  repo.write('src/run.js', 'export function run() {\n  return helper();\n}\n\nfunction helper() {\n  return 1;\n}\n');
-  repo.commit('init');
-  repo.write('src/run.js', 'export function run() {\n  return helper();\n}\n');
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/run.js');
-  await expect(newCell(page, 2)).toHaveText('  return helper();');
-
-  await modClickWord(page, newCell(page, 2), 'helper');
-  await expect(page.getByRole('status')).toHaveText('helper is only defined before this change');
-  // In the file view of the old side, where the definition is.
-  await expect(page).toHaveURL(/#mode=working&file=src%2Frun\.js&view=file&side=old&line=5$/);
-  const target = targetRows(page);
-  await expect(target).toHaveAttribute('data-o', '5');
-  await expect(target).toContainText('function helper()');
-});
-
 
 test('holding Ctrl over an identifier marks it as a link, and letting go unmarks it', async ({ page, repo, revue }) => {
-  setup(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js');
+  await openUse(page, repo, revue);
   const main = page.locator('#main');
   const cell = newCell(page, 4);
   await expect(cell).toHaveText('  render();');
@@ -372,9 +348,7 @@ test('holding Ctrl over an identifier marks it as a link, and letting go unmarks
 // A lookup asks about the range the page holds, which is the next view's as soon as one is asked for, while the rows
 // clicked are still the last view's. So a Ctrl+click is ignored until the next view (its tree held here) is drawn.
 test('a Ctrl+click on a view that another one is replacing is ignored', async ({ page, repo, revue }) => {
-  setup(repo);
-  const s = await revue.start();
-  await s.open(page, 'mode=working&file=src/use.js');
+  await openUse(page, repo, revue);
   await expect(newCell(page, 4)).toHaveText('  render();');
   const lookups = recordRequests(page, /^\/api\/def$/);
 
@@ -416,7 +390,7 @@ test.describe('a lookup that answers late', () => {
       await expect(targetRows(page)).toHaveAttribute('data-n', '1');
     } },
     helper: { line: 5, what: 'opens the picker', seen: async (page: Page) => {
-      await expect(page.getByRole('menu', { name: 'Definitions of helper' }).getByRole('menuitem')).toHaveCount(2);
+      await expect(helperPicker(page).getByRole('menuitem')).toHaveCount(2);
     } },
     missing: { line: 6, what: 'says there is none', seen: async (page: Page) => {
       await expect(page.getByRole('status')).toHaveText('No definition found for missing');

@@ -26,33 +26,24 @@ fn repo() -> (TempDir, Server) {
     (dir, s)
 }
 
+// A name that isn't local is refused on every path. A local name with another port is another origin (a page on
+// another local server, or a rebound name on a port this server doesn't own), so the port has to match too.
 #[test]
-fn non_local_host_is_refused_on_every_path() {
-    let (_dir, s) = repo();
-    for p in PATHS {
-        assert_eq!(status_only(s.port, p, &format!("evil.example:{}", s.port)), 403, "{p}");
-        assert_eq!(status_only(s.port, p, "evil.example"), 403, "{p}");
-    }
-}
-
-// A local name with another port is another origin (a page on another local server, or a rebound name on a port
-// this server doesn't own), so the port has to match too.
-#[test]
-fn loopback_and_localhost_with_another_port_are_refused() {
+fn only_a_local_host_with_the_server_port_is_allowed() {
     let (_dir, s) = repo();
     let other = s.port.checked_add(1).unwrap_or(s.port - 1);
+    let cases = [
+        (format!("evil.example:{}", s.port), 403),
+        ("evil.example".to_string(), 403),
+        (format!("127.0.0.1:{other}"), 403),
+        (format!("localhost:{other}"), 403),
+        (format!("127.0.0.1:{}", s.port), 200),
+        (format!("localhost:{}", s.port), 200),
+    ];
     for p in PATHS {
-        assert_eq!(status_only(s.port, p, &format!("127.0.0.1:{other}")), 403, "{p}");
-        assert_eq!(status_only(s.port, p, &format!("localhost:{other}")), 403, "{p}");
-    }
-}
-
-#[test]
-fn loopback_and_localhost_with_the_server_port_are_allowed() {
-    let (_dir, s) = repo();
-    for p in PATHS {
-        assert_eq!(status_only(s.port, p, &format!("127.0.0.1:{}", s.port)), 200, "{p}");
-        assert_eq!(status_only(s.port, p, &format!("localhost:{}", s.port)), 200, "{p}");
+        for (host, want) in &cases {
+            assert_eq!(status_only(s.port, p, host), *want, "{p}, host {host}");
+        }
     }
 }
 

@@ -89,32 +89,28 @@ fn tree_changes(s: &Server, params: &[(&str, &str)]) -> Value {
     untagged(s.body("/api/tree", params)["changes"].clone())
 }
 
+// A pure rename with spaces in its path, a rename with edits and unicode paths, and, where a file can have one, a
+// rename and a modification with a tab in their paths.
 #[test]
-fn changes_parses_a_pure_rename_with_spaces_in_the_path() {
+fn changes_parses_renames_with_spaces_unicode_and_tabs_in_their_paths() {
     let r = renames();
     let (status, body) = r.s.json("/api/tree", &[("mode", "commit"), ("ref", &r.renames)]);
     assert_eq!(status, 200);
-    assert_eq!(untagged(body["changes"]["new name.txt"].clone()), json!({ "status": "R", "oldPath": "old name.txt", "add": 0, "del": 0 }));
-    assert!(body["changes"].get("old name.txt").is_none());
-}
-
-#[test]
-fn changes_parses_a_rename_with_edits_and_unicode_paths() {
-    let r = renames();
-    let body = r.s.body("/api/tree", &[("mode", "commit"), ("ref", &r.renames)]);
-    assert_eq!(untagged(body["changes"]["dír/ünï moved.txt"].clone()), json!({ "status": "R", "oldPath": "ünï.txt", "add": 1, "del": 1 }));
-    assert!(body["files"].as_array().unwrap().contains(&json!("dír/ünï moved.txt")));
-}
-
-#[test]
-fn changes_handles_a_tab_in_renamed_and_modified_paths() {
-    let r = renames();
-    let ch = tree_changes(&r.s, &[("mode", "commit"), ("ref", &r.renames)]);
+    let ch = untagged(body["changes"].clone());
+    let mut want = vec![
+        ("new name.txt", json!({ "status": "R", "oldPath": "old name.txt", "add": 0, "del": 0 })),
+        ("dír/ünï moved.txt", json!({ "status": "R", "oldPath": "ünï.txt", "add": 1, "del": 1 })),
+    ];
     if tabs() {
-        assert_eq!(ch["tab\tmoved.txt"], json!({ "status": "R", "oldPath": "tab\there.txt", "add": 0, "del": 0 }));
-        assert_eq!(ch["keep\ttab.txt"], json!({ "status": "M", "add": 1, "del": 1 }));
+        want.push(("tab\tmoved.txt", json!({ "status": "R", "oldPath": "tab\there.txt", "add": 0, "del": 0 })));
+        want.push(("keep\ttab.txt", json!({ "status": "M", "add": 1, "del": 1 })));
     }
-    assert_eq!(ch.as_object().unwrap().len(), if tabs() { 4 } else { 2 });
+    for (path, change) in &want {
+        assert_eq!(&ch[path], change, "{path}");
+    }
+    assert_eq!(ch.as_object().unwrap().len(), want.len());
+    assert!(ch.get("old name.txt").is_none());
+    assert!(body["files"].as_array().unwrap().contains(&json!("dír/ünï moved.txt")));
     // The rename's diff is found through its old path.
     let (status, d) = r.s.json("/api/diff", &[("mode", "commit"), ("ref", &r.renames), ("path", "dír/ünï moved.txt"), ("old", "ünï.txt")]);
     assert_eq!(status, 200);
@@ -127,19 +123,18 @@ fn changes_handles_a_tab_in_renamed_and_modified_paths() {
 #[test]
 fn check_ref_rejects_unsafe_characters_and_a_leading_dash() {
     let (_dir, s) = branches();
-    for r in ["-p", "--all", "--output=/tmp/x", "a b", "a;b", "$(id)", "main:file", "a\\b", "a'b"] {
-        let (status, body) = s.json("/api/tree", &[("mode", "commit"), ("ref", r)]);
-        assert_eq!(status, 400, "{r}");
-        assert!(body["error"].as_str().unwrap().starts_with("bad ref"), "{r}");
+    let mut cases: Vec<(&str, Vec<(&str, &str)>)> = ["-p", "--all", "--output=/tmp/x", "a b", "a;b", "$(id)", "main:file", "a\\b", "a'b"]
+        .into_iter()
+        .map(|r| ("/api/tree", vec![("mode", "commit"), ("ref", r)]))
+        .collect();
+    cases.push(("/api/tree", vec![("mode", "branch"), ("base", "-x")]));
+    cases.push(("/api/tree", vec![("mode", "branch"), ("head", "--all")]));
+    cases.push(("/api/log", vec![("branch", "--all")]));
+    for (path, params) in &cases {
+        let (status, body) = s.json(path, params);
+        assert_eq!(status, 400, "{path} {params:?}");
+        assert!(body["error"].as_str().unwrap().starts_with("bad ref"), "{path} {params:?}: {body}");
     }
-    for params in [[("mode", "branch"), ("base", "-x")], [("mode", "branch"), ("head", "--all")]] {
-        let (status, body) = s.json("/api/tree", &params);
-        assert_eq!(status, 400, "{params:?}");
-        assert!(body["error"].as_str().unwrap().starts_with("bad ref"));
-    }
-    let (status, body) = s.json("/api/log", &[("branch", "--all")]);
-    assert_eq!(status, 400);
-    assert!(body["error"].as_str().unwrap().starts_with("bad ref"));
     // Ordinary ref syntax still passes.
     for r in ["HEAD~1", "main^", "HEAD@{0}", "feature"] {
         assert_eq!(s.get("/api/tree", &[("mode", "commit"), ("ref", r)]).status, 200, "{r}");

@@ -1,6 +1,5 @@
-// Running the git CLI, the error type every request handler returns, and starting threads. Diffs, grep, the untracked
-// file list and `git switch` go through the CLI so their output is exactly git's; everything else reads the repo in
-// process (repo.rs).
+// Running the git CLI, the error type every request handler returns, and starting threads. Everything that doesn't
+// need git's exact output reads the repo in process (repo.rs).
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{Read, Write};
@@ -41,9 +40,8 @@ impl From<std::io::Error> for Error {
     }
 }
 
-// Threads. The OS may refuse one (EAGAIN near the process's or the user's limit), and std::thread::spawn panics then,
-// taking down the thread that asked (the accept loop, say); these return the error instead. A request that can't get
-// a thread fails with 503 (`no_thread`) and the server goes on.
+// The OS may refuse a thread (EAGAIN near the limit), and std::thread::spawn panics then; these return the error
+// instead. A request that can't get a thread fails with 503 (`no_thread`).
 pub fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<JoinHandle<T>> {
     refuse_spawn()?;
     std::thread::Builder::new().spawn(f)
@@ -85,10 +83,8 @@ pub fn git_error(msg: String) -> Error {
     internal(msg)
 }
 
-// Run git with core.quotepath=off and colors off whatever the user's config says (color.ui=always would put escape
-// codes in diffs and in grep output). Exit codes outside `allow` are errors carrying git's stderr.
-// A git command in `root` whose output doesn't depend on the user's config: paths unquoted, no colors. Every git call
-// goes through this, including ones that stream their output instead of using git_bytes.
+// A git command in `root` whose output doesn't depend on the user's config: paths unquoted, no colors (color.ui=always
+// would put escape codes in diffs and grep output). Every git call goes through this.
 pub fn command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "color.diff=never", "-c", "color.grep=never"]);
@@ -127,8 +123,7 @@ pub fn git_bytes<S: AsRef<OsStr>>(root: &Path, args: &[S], allow: &[i32], input:
     Err(git_error(stderr))
 }
 
-// The first `n` bytes of a git command's output (all of it when shorter). git is killed once they are in, so a big
-// object is never read through just to see how it starts.
+// The first `n` bytes of a git command's output (all of it when shorter). git is killed once they are in.
 pub fn git_head<S: AsRef<OsStr>>(root: &Path, args: &[S], n: usize) -> Result<Vec<u8>> {
     let mut cmd = command(root);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());

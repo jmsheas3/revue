@@ -82,8 +82,9 @@ PNG, JPEG, GIF, WebP and ICO files are shown as pictures: a changed image before
 revue doesn't draw these, and says why instead:
 
 - an image over 20 MB or 50 million pixels;
-- an SVG over 2 MB, one that would draw over 50,000 elements (counting the copies its `<use>`s make), or one that embeds images (as `data:` URLs) that revue can't check or that come to over 50 million pixels in all;
-- an SVG that isn't well-formed XML, which browsers don't draw at all. Its Image tab says what is wrong and on which line, such as `</h> doesn't close <g> (line 3)` or an `xlink:href` without its `xmlns:xlink`. Only what both Chromium and Firefox refuse to draw counts as broken.
+- an SVG over 2 MB, one that would draw over 50,000 elements (counting the copies its `<use>`s make), or one that embeds images (as `data:` URLs) that revue can't check or that come to over 50 million pixels in all.
+
+An SVG that isn't well-formed XML is one browsers don't draw at all, so its Image tab says it couldn't be loaded.
 
 Why these limits exist is under [Security](security.md#-repo-content-is-untrusted).
 
